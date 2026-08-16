@@ -1,0 +1,28 @@
+{
+  "name": "minesociety",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Simulation de soci\u00e9t\u00e9 \u00e9mergente dans Minecraft, pilot\u00e9e par des bots LLM",
+  "packageManager": "pnpm@10.17.1",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev:bot": "pnpm --filter @minesociety/agents dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "mc:probe": "pnpm --filter @minesociety/agents probe",
+    "mc:uuid": "node scripts/offline-uuid.mjs",
+    "mc:selftest": "pnpm --filter @minesociety/agents selftest",
+    "crafty:provision": "node scripts/provision-crafty.mjs",
+    "sandbox:up": "docker compose up -d",
+    "sandbox:down": "docker compose down",
+    "sandbox:logs": "docker compose logs -f mc",
+    "sandbox:console": "docker compose exec mc rcon-cli",
+    "sandbox:whitelist": "node scripts/offline-uuid.mjs --write-sandbox"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}

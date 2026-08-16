@@ -1,0 +1,80 @@
+# Bac à sable local : Paper + BlueMap, jetable.
+#
+# Ce n'est PAS le serveur de production — celui-ci tourne sur l'Umbrel via Crafty
+# (cf. CLAUDE.md § Topologie). Ce bac à sable sert à développer les bots sans
+# toucher au monde réel, et à travailler même quand le serveur principal est sur
+# une version que mineflayer ne sait pas parler.
+#
+# ⚠️ offline-mode : n'importe qui peut usurper n'importe quel pseudo. Jamais
+# exposé sur Internet. LAN / Tailscale uniquement, whitelist activée
+# (`pnpm sandbox:whitelist`).
+
+services:
+  mc:
+    image: itzg/minecraft-server:java21
+    # Nommé d'après COMPOSE_PROJECT_NAME : deux bacs à sable peuvent coexister
+    # (`COMPOSE_PROJECT_NAME=nav pnpm sandbox:up`) sans se disputer le conteneur.
+    container_name: '${COMPOSE_PROJECT_NAME:-minesociety}-mc'
+    restart: unless-stopped
+    # Nécessaire pour que `docker attach` donne une console serveur utilisable.
+    tty: true
+    stdin_open: true
+    # Ports propres au bac à sable — à ne pas confondre avec MC_PORT, qui désigne
+    # le serveur que visent les bots. Les décaler fait cohabiter plusieurs instances.
+    ports:
+      - '${SANDBOX_PORT:-25565}:25565' # Minecraft (LAN/Tailscale)
+      - '${SANDBOX_BLUEMAP_PORT:-8100}:8100' # BlueMap (carte web)
+      - '127.0.0.1:${SANDBOX_RCON_PORT:-25575}:25575' # RCON — localhost uniquement
+    environment:
+      EULA: 'TRUE'
+
+      # ─── Version ───────────────────────────────────────────────────────────
+      # Alignée sur MC_VERSION : le bot et son bac à sable ne peuvent pas diverger.
+      # Le facteur limitant est mineflayer — vérifier avec `pnpm mc:probe` avant
+      # toute montée de version. Voir CLAUDE.md § Versions.
+      TYPE: 'PAPER'
+      VERSION: '${MC_VERSION:?MC_VERSION manquant — copier .env.example vers .env}'
+      PAPER_CHANNEL: 'default'
+
+      # ─── Runtime ───────────────────────────────────────────────────────────
+      MEMORY: '4G'
+      TZ: '${TZ:-Europe/Paris}'
+      USE_AIKAR_FLAGS: 'TRUE'
+
+      # ─── Accès ─────────────────────────────────────────────────────────────
+      # Les bots Mineflayer n'ont pas de compte Mojang : offline-mode obligatoire.
+      ONLINE_MODE: 'FALSE'
+      ENABLE_WHITELIST: 'TRUE'
+      ENFORCE_WHITELIST: 'TRUE'
+      # Volontairement PAS de WHITELIST/OPS ici : itzg résout les pseudos via
+      # l'API Mojang, ce qui produit les mauvais UUID en offline-mode.
+      # `pnpm sandbox:whitelist` écrit les UUID hors-ligne corrects à la place.
+      ENABLE_RCON: 'TRUE'
+      RCON_PASSWORD: '${RCON_PASSWORD:?RCON_PASSWORD manquant — copier .env.example vers .env}'
+
+      # ─── Monde ─────────────────────────────────────────────────────────────
+      MOTD: 'MineSociety — bac à sable'
+      DIFFICULTY: 'normal'
+      MODE: 'survival'
+      LEVEL_SEED: '${MC_SEED:-}'
+      # `FLAT` donne un monde sans relief : le banc d'essai y mesure les actions
+      # sans que le terrain vienne fausser le résultat. `DEFAULT` pour un vrai monde.
+      LEVEL_TYPE: '${MC_LEVEL_TYPE:-DEFAULT}'
+      SPAWN_PROTECTION: '0'
+      VIEW_DISTANCE: '10'
+      SIMULATION_DISTANCE: '6'
+
+      # ─── Plugins ───────────────────────────────────────────────────────────
+      # BlueMap 5.16 couvre 1.21.5 → 1.21.11. À faire évoluer avec VERSION.
+      MODRINTH_PROJECTS: 'bluemap:5.16-paper'
+      MODRINTH_DOWNLOAD_DEPENDENCIES: 'none'
+    volumes:
+      - ./infra/paper/data:/data
+      # Seul réglage BlueMap qu'il faut forcer ; le reste est auto-généré.
+      - ./infra/bluemap/core.conf:/data/plugins/BlueMap/core.conf
+    healthcheck:
+      test: ['CMD', 'mc-health']
+      start_period: 5m
+      interval: 30s
+      timeout: 20s
+      retries: 20

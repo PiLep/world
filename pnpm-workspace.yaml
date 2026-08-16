@@ -1,0 +1,13 @@
+packages:
+  - 'packages/*'
+
+# pnpm 10 bloque les scripts d'install par défaut. esbuild (via tsx) doit
+# installer son binaire natif pour que `pnpm dev:bot` fonctionne.
+onlyBuiltDependencies:
+  - esbuild
+
+# mineflayer-pathfinder 2.4.5 laisse des états internes bloqués (`placing`, contrôle
+# `jump`) qui figent le bot en plein trajet : il pousse en avant sans avancer.
+# Patch repris de Mindcraft, qui maintient ces correctifs pour la même version.
+patchedDependencies:
+  mineflayer-pathfinder@2.4.5: patches/mineflayer-pathfinder@2.4.5.patch

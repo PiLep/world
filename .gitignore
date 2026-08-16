@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.tsbuildinfo
+
+.env
+.env.local
+
+# Données runtime du serveur Minecraft (monté dans le conteneur)
+infra/paper/data/
+
+*.log
+.DS_Store

@@ -1,0 +1,30 @@
+{
+  "name": "@minesociety/agents",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "probe": "tsx src/probe.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "selftest": "tsx src/selftest.ts"
+  },
+  "dependencies": {
+    "@nxg-org/mineflayer-auto-jump": "^0.8.0",
+    "minecraft-data": "^3.113.2",
+    "minecraft-protocol": "^1.67.0",
+    "mineflayer": "^4.37.1",
+    "mineflayer-collectblock": "^1.6.0",
+    "mineflayer-pathfinder": "^2.4.5",
+    "mineflayer-tool": "^1.2.0",
+    "vec3": "^0.1.10"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "tsx": "^4.23.12",
+    "typescript": "^7.0.2"
+  }
+}
