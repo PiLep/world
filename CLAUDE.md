@@ -234,17 +234,19 @@ le bot sait se déplacer, c'est le pilotage du pathfinder qui échoue.
 Mesuré par `pnpm mc:selftest` le 16/08/2026. Un modèle doit connaître ces chiffres :
 il choisira des outils fiables et découpera lui-même ce qui ne l'est pas.
 
-| Environnement | Score | Détail marquant |
+| Environnement | Score | Détail |
 | --- | --- | --- |
-| Monde plat | **13/13** | tout passe, zéro blocage |
-| Terrain vallonné vierge | 6/13 | `goTo` court 3/3 |
-| Autre site vierge | 6/11 | `explore` 2/2, `mine` 2/2 |
-| Flanc de montagne | 4/16 | `mine` 3/3, navigation 0/9 |
-| Site hostile | 1/11 | seul `stop` passe |
+| Monde plat, difficulté `peaceful` | **12/13** | navigation 9/9, `stop` 1/1, minage 2/3 |
+| Terrain accidenté vierge | 4-6/11 | très variable selon le relief |
+| Flanc de montagne | 4/16 | minage 3/3, navigation en échec |
 
-`stop` réussit partout. `mine` réussit dès que le matériau est présent et le terrain
-praticable. `goTo` et `explore` dépendent entièrement du relief : de 3/3 à 0/3 selon
-l'endroit, à code identique.
+`stop` réussit partout. Sur terrain praticable, la navigation est intégralement
+fiable et le minage rend son butin. `goTo` et `explore` dépendent du relief : de 3/3
+à 0/3 selon l'endroit, à code identique.
+
+**Mettre le bac à sable en `peaceful`.** Un bot tué par un monstre lâche son
+inventaire : on a longtemps cru à un minage qui ne ramassait rien, alors que le butin
+partait avec la mort du bot. `MC_DIFFICULTY` pilote les deux instances.
 
 **À retenir pour la phase 2** : les déplacements courts sont fiables, les longs ne le
 sont pas. Le LLM doit viser des cibles proches et dégagées et enchaîner, plutôt que

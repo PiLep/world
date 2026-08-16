@@ -54,7 +54,10 @@ services:
 
       # ─── Monde ─────────────────────────────────────────────────────────────
       MOTD: 'MineSociety — bac à sable'
-      DIFFICULTY: 'normal'
+      # Même réglage que l'instance de production : des bots tués par des monstres
+      # perdent leur inventaire et brouillent toute mesure — on a cherché longtemps
+      # pourquoi le butin d'un minage réussi disparaissait.
+      DIFFICULTY: '${MC_DIFFICULTY:-peaceful}'
       MODE: 'survival'
       LEVEL_SEED: '${MC_SEED:-}'
       # `FLAT` donne un monde sans relief : le banc d'essai y mesure les actions

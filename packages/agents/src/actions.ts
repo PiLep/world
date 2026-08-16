@@ -123,6 +123,8 @@ const ENCLOSED_HEADROOM = 3
 
 /** Budget de temps par bloc confié à collectblock (trajet + outil + creusage + ramassage). */
 const COLLECT_TIMEOUT_MS = 20_000
+/** Fréquence de vérification de l'état du monde pendant un minage. */
+const COLLECT_POLL_MS = 400
 /** Rayon de récupération des objets tombés après un minage, en blocs. */
 const DROP_PICKUP_RADIUS = 12
 
@@ -417,15 +419,40 @@ export class BotActions {
       )
     }
 
+    const allBroken = () =>
+      targets.every((block) => this.bot.blockAt(block.position)?.type !== blockType.id)
+
+    // Le minage n'est fini que butin en poche. S'arrêter dès que les blocs ont
+    // disparu coupait collectblock en pleine phase de ramassage : deux blocs cassés,
+    // zéro objet récupéré.
+    const nothingLeftToPickUp = () =>
+      Object.values(this.bot.entities).every(
+        (entity) =>
+          entity.name !== 'item' ||
+          entity.position.distanceTo(this.bot.entity.position) > DROP_PICKUP_RADIUS,
+      )
+
+    /**
+     * `collect()` ne se résout pas toujours une fois le travail fait : mesuré à
+     * 40 s d'attente pour deux blocs cassés en 5 s. On surveille donc l'état du
+     * monde et on rend la main dès que les cibles ont disparu.
+     */
+    const finished = (async () => {
+      const deadline = Date.now() + COLLECT_TIMEOUT_MS * count
+      while (Date.now() < deadline) {
+        await sleep(COLLECT_POLL_MS)
+        if (allBroken() && nothingLeftToPickUp()) return
+      }
+      throw new ActionError('trop long')
+    })()
+
     let cause = ''
     try {
       await Promise.race([
         // `ignoreNoPath` : viser au mieux plutôt que renoncer au premier bloc
         // inaccessible — un filon partiellement muré reste exploitable.
         this.bot.collectBlock.collect(targets, { ignoreNoPath: true }),
-        sleep(COLLECT_TIMEOUT_MS * count).then(() => {
-          throw new ActionError(`trop long`)
-        }),
+        finished,
       ])
     } catch (error) {
       if (isPathInterrupted(error)) throw error
@@ -434,6 +461,9 @@ export class BotActions {
       // modèle, qui ne peut ni corriger sa demande ni choisir autre chose.
       cause = error instanceof Error ? error.message : String(error)
     }
+
+    // La tâche peut encore tourner si l'on a rendu la main sur l'état du monde.
+    await this.bot.collectBlock.cancelTask().catch(() => {})
 
     // Les objets tombés hors du rayon de ramassage automatique restent au sol :
     // collectblock sait aussi les collecter, on lui repasse la main dessus.

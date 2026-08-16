@@ -120,9 +120,9 @@ const SCENARIOS: Scenario[] = [
       )
       if (!name) throw new Skipped('aucun bloc de sol ici')
 
-      const before = countItems(bot)
+      const before = snapshot(bot)
       const mined = await actions.mine(name, 2)
-      const gained = countItems(bot) - before
+      const gained = gainedSince(before, bot)
       if (mined !== 2) throw new ActionError(`${mined}/2 minés`)
       // Un bloc cassé mais non ramassé est un échec : l'outil doit rendre du butin.
       if (gained < mined) throw new ActionError(`${mined} cassés mais ${gained} ramassés`)
@@ -144,9 +144,9 @@ const SCENARIOS: Scenario[] = [
       )
       if (!name) throw new Skipped('aucune bûche ici')
 
-      const before = countItems(bot)
+      const before = snapshot(bot)
       const mined = await actions.mine(name, 1)
-      const gained = countItems(bot) - before
+      const gained = gainedSince(before, bot)
       if (gained < mined) throw new ActionError(`${mined} cassée mais ${gained} ramassée`)
       return `${mined} × ${name}, ${gained} en poche`
     },
@@ -159,21 +159,46 @@ const SCENARIOS: Scenario[] = [
       if (!target) throw new ActionError('aucune cible à cette distance')
 
       const journey = actions.goTo(target.x, target.y + 1, target.z, 2).catch(() => undefined)
-      await sleep(1500)
-      const moving = bot.pathfinder.isMoving()
+      await sleep(1200)
       actions.stop()
-      await journey.catch(() => {})
-      await sleep(500)
+      await journey
+      await sleep(800)
 
-      if (!moving) throw new ActionError('le bot n’avait pas démarré')
+      // La propriété qui compte est celle-ci, et elle vaut que le bot ait eu le temps
+      // de démarrer ou non : après `stop`, plus de trajet en cours ni d'objectif actif.
+      // Exiger qu'il soit encore en route rendait le test dépendant de sa vitesse.
       if (bot.pathfinder.isMoving()) throw new ActionError('toujours en mouvement après stop')
+      if (bot.pathfinder.goal !== null) throw new ActionError('objectif encore actif après stop')
       return 'arrêt net'
     },
   },
 ]
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-const countItems = (bot: Bot) => bot.inventory.items().reduce((total, i) => total + i.count, 0)
+/**
+ * Photo de l'inventaire par type d'objet.
+ *
+ * Compter le total confond tout : une variation venue d'ailleurs — un objet consommé,
+ * un empilement réorganisé — était lue comme un butin négatif et faisait échouer un
+ * minage pourtant réussi. Ce qui compte est qu'un type ait augmenté.
+ */
+const snapshot = (bot: Bot): Map<string, number> => {
+  const counts = new Map<string, number>()
+  for (const item of bot.inventory.items()) {
+    counts.set(item.name, (counts.get(item.name) ?? 0) + item.count)
+  }
+  return counts
+}
+
+/** Total des objets dont la quantité a augmenté depuis la photo. */
+const gainedSince = (before: Map<string, number>, bot: Bot): number => {
+  let gained = 0
+  for (const [name, count] of snapshot(bot)) {
+    const delta = count - (before.get(name) ?? 0)
+    if (delta > 0) gained += delta
+  }
+  return gained
+}
 
 async function main() {
   const bot = createBot({
