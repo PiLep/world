@@ -308,6 +308,29 @@ près, ou creuser. C'est la forme qu'attend un outil LLM.
 Ces méthodes ne lèvent plus que sur interruption (une consigne en remplace une autre)
 ou erreur d'appel (joueur invisible, coordonnées invalides).
 
+### Percement en dernier recours
+
+Quand ni le trajet direct ni les contournements ne passent, `travel` fait creuser le
+bot droit vers la cible, en escalier s'il faut monter. C'est lent, ça marque le
+paysage, mais ça rend le déplacement **indépendant du relief** : là où le pathfinder
+renonce, un tunnel passe.
+
+Le percement est volontairement primitif — aucune recherche de chemin, juste une
+ligne droite — parce que c'est précisément quand la recherche de chemin échoue qu'on
+y recourt. Il refuse de percer vers l'eau ou la lave, qui noieraient la galerie.
+
+Première version à plat : le bot arrivait **21 blocs sur 24** puis restait bloqué dix
+mètres sous un sommet. D'où l'escalier.
+
+Le percement rapproche nettement — de 0-5 blocs parcourus à 10-21 sur les trajets qui
+échouaient — mais **il ne suffit pas** sur les reliefs les plus hostiles, et il allonge
+les échecs. Son budget est donc serré : mieux vaut un refus rapide et renseigné qu'une
+longue tentative vaine.
+
+**Effet de bord à connaître** : après un percement le bot se trouve dans une galerie,
+et les actions suivantes partent de là. Le banc d'essai se désenterre au démarrage,
+mais un enchaînement d'actions peut laisser le bot sous terre.
+
 ### Contournement latéral
 
 Après un blocage, le pathfinder recalcule **le même chemin** : rien n'a changé dans le

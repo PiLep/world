@@ -72,6 +72,10 @@ const NAVIGATION_TIMEOUT_MS = 25_000
  * Mieux vaut un refus net et rapide, que l'appelant peut convertir en autre chose.
  */
 const TRAVEL_BUDGET_MS = 45_000
+/** Temps supplémentaire accordé au percement, une fois le pathfinder en échec. */
+const TUNNEL_BUDGET_MS = 20_000
+/** Distance à laquelle on considère le percement arrivé à destination. */
+const TUNNEL_ARRIVAL = 3
 
 /**
  * Détection d'enlisement.
@@ -115,6 +119,20 @@ const MAX_STALLED_HOPS = 4
  * Commence droit devant, puis alterne de part et d'autre en s'écartant.
  */
 const DETOUR_OFFSETS = [0, 6, -6, 10, -10] as const
+
+/**
+ * Percement en dernier recours.
+ *
+ * Quand ni le trajet direct ni les contournements ne passent, le bot creuse droit
+ * vers la cible. C'est lent et ça marque le paysage, mais ça rend le déplacement
+ * indépendant du relief : le pathfinder échoue sur les reliefs accidentés, un tunnel
+ * non.
+ */
+const TUNNEL_MAX_STEPS = 24
+/** Temps de poussée après avoir dégagé un pas, en millisecondes. */
+const TUNNEL_STEP_MS = 500
+/** On ne perce pas vers un liquide : inonder la galerie noie le bot. */
+const TUNNEL_FORBIDDEN = new Set(['water', 'lava'])
 
 /** Profondeur maximale de désenterrement, en blocs. */
 const ESCAPE_MAX_DEPTH = 24
@@ -222,7 +240,7 @@ export class BotActions {
     const description = `atteindre ${Math.round(x)} ${Math.round(y)} ${Math.round(z)}`
     // Même découpage que `explore` : au-delà d'une douzaine de blocs, un objectif
     // unique fait tourner le pathfinder en rond au lieu d'échouer franchement.
-    return this.travel(x, z, description, () => new goals.GoalNear(x, y, z, range))
+    return this.travel(x, z, description, () => new goals.GoalNear(x, y, z, range), y)
   }
 
   /**
@@ -249,6 +267,7 @@ export class BotActions {
     z: number,
     description: string,
     finalGoal: () => goalTypes.Goal,
+    targetY?: number,
   ): Promise<TravelResult> {
     const origin = this.bot.entity.position.clone()
     const report = (stoppedBy?: string): TravelResult => {
@@ -261,14 +280,28 @@ export class BotActions {
       }
     }
 
+    const deadline = Date.now() + TRAVEL_BUDGET_MS + TUNNEL_BUDGET_MS
+
     try {
       await this.approachInHops(x, z, description)
       await this.navigate(finalGoal(), description)
       return report()
     } catch (error) {
       if (isPathInterrupted(error)) throw error
-      if (error instanceof ActionError) return report(error.message)
-      throw error
+
+      // Tout échec du pathfinder déclenche le percement, y compris son « NoPath » :
+      // l'absence de chemin est justement le signal le plus net qu'il faut creuser.
+      // Ne réagir qu'à nos propres délais laissait passer ce cas, le plus fréquent
+      // sur terrain très accidenté.
+      await this.tunnelToward(x, z, targetY ?? this.bot.entity.position.y, deadline)
+      try {
+        await this.navigate(finalGoal(), description)
+        return report()
+      } catch (second) {
+        if (isPathInterrupted(second)) throw second
+        const reason = second instanceof Error ? second.message : String(second)
+        return report(reason)
+      }
     }
   }
 
@@ -374,6 +407,49 @@ export class BotActions {
       }
     }
     return null
+  }
+
+  /**
+   * Perce droit vers (x, z) : dégage la tête et les pieds, avance d'un pas, répète.
+   *
+   * Dernier recours, quand le pathfinder a renoncé. Volontairement primitif — pas de
+   * recherche de chemin, juste une ligne droite — parce que c'est précisément quand
+   * la recherche de chemin échoue qu'on en a besoin.
+   */
+  private async tunnelToward(x: number, z: number, y: number, deadline: number): Promise<void> {
+    for (let step = 0; step < TUNNEL_MAX_STEPS; step++) {
+      if (Date.now() > deadline) return
+
+      const from = this.bot.entity.position
+      const dx = x - from.x
+      const dz = z - from.z
+      const remaining = Math.hypot(dx, dz)
+      if (remaining <= TUNNEL_ARRIVAL) return
+
+      await this.bot.look(Math.atan2(-dx, -dz), 0, true)
+
+      // Percer en escalier plutôt qu'à plat : une galerie horizontale amène le bot
+      // sous sa cible sans jamais l'atteindre — mesuré 21 blocs parcourus sur 24,
+      // bloqué dix mètres sous un sommet.
+      const climbing = y - from.y > 1
+      const ahead = from.offset(dx / remaining, 0, dz / remaining).floored()
+      for (const dy of climbing ? [2, 1, 0] : [1, 0]) {
+        const block = this.bot.blockAt(ahead.offset(0, dy, 0))
+        if (!block || block.boundingBox !== 'block') continue
+        if (TUNNEL_FORBIDDEN.has(block.name)) return
+        if (!this.bot.canDigBlock(block)) return
+
+        await this.bot.tool.equipForBlock(block, {}).catch(() => {})
+        await this.bot.dig(block).catch(() => {})
+      }
+
+      this.bot.setControlState('forward', true)
+      if (climbing) this.bot.setControlState('jump', true)
+      await sleep(TUNNEL_STEP_MS)
+      this.bot.setControlState('jump', false)
+      this.bot.setControlState('forward', false)
+      await sleep(150)
+    }
   }
 
   /** Rejoint un joueur (ou un autre bot) à portée de vue. */
