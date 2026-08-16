@@ -295,6 +295,25 @@ infinie face à un bloc incassable).
 des bonds courts. `goTo` court passe, `goTo` moyen et `explore` restent à 0/3 sur
 terrain accidenté.
 
+### Contournement latéral
+
+Après un blocage, le pathfinder recalcule **le même chemin** : rien n'a changé dans le
+monde, l'A* rend la même réponse, le bot se coince à l'identique. `approachInHops`
+décale donc le point de passage suivant perpendiculairement à la marche
+(`DETOUR_OFFSETS`), ce qui pose un problème réellement différent à l'A*.
+
+Mesuré sur un même site : blocages **80 → 20**, `goTo` moyen **0/2 → 2/2**.
+
+### Échecs bornés
+
+Un outil qui met cent secondes à répondre « je n'y arrive pas » est inexploitable par
+un modèle. `TRAVEL_BUDGET_MS` borne le trajet entier, bonds compris, en plus du délai
+par bond — les échecs sont passés de 80-100 s à une soixantaine.
+
+**Attention aux comparaisons** : `spreadplayers` ne redonne jamais le même relief, même
+aux mêmes coordonnées. Deux campagnes « au même endroit » ne sont pas comparables ;
+seul le monde plat offre une référence stable.
+
 ## Leçons de la doc mineflayer
 
 - `bot.dig()` se résout **aussi bien quand le bloc casse que lorsqu'elle est

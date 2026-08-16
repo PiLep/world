@@ -45,7 +45,15 @@ const SEARCH_RADIUS = 64
  * échec quand le bot s'englue (typiquement dans l'eau) : sans cette borne, une
  * action ne rend jamais la main — inexploitable pour la boucle LLM de la phase 2.
  */
-const NAVIGATION_TIMEOUT_MS = 60_000
+const NAVIGATION_TIMEOUT_MS = 25_000
+/**
+ * Budget total d'un déplacement, bonds compris.
+ *
+ * Un outil qui met cent secondes à répondre « je n'y arrive pas » est inexploitable :
+ * le modèle attend, ne peut rien tenter d'autre, et l'utilisateur croit le bot planté.
+ * Mieux vaut un refus net et rapide, que l'appelant peut convertir en autre chose.
+ */
+const TRAVEL_BUDGET_MS = 45_000
 
 /**
  * Détection d'enlisement.
@@ -76,6 +84,8 @@ const UNWEDGE_HOP_MS = 600
  * un objectif atteignable après chaque aléa.
  */
 const HOP_DISTANCE = 8
+/** En deçà, on vise directement : découper coûterait plus qu'il ne rapporte. */
+const MIN_TRIP_TO_SPLIT = 14
 /** Garde-fou : au-delà, on considère que le trajet n'aboutira pas. */
 const MAX_HOPS = 16
 /** En deçà, le bond n'a rien donné. */
@@ -215,6 +225,7 @@ export class BotActions {
    * local coûte un bond au lieu du trajet entier.
    */
   private async approachInHops(x: number, z: number, description: string): Promise<void> {
+    const deadline = Date.now() + TRAVEL_BUDGET_MS
     let stalled = 0
     let detour = 0
 
@@ -222,8 +233,15 @@ export class BotActions {
       const from = this.bot.entity.position
       const dx = x - from.x
       const dz = z - from.z
+      if (Date.now() > deadline) {
+        throw new ActionError(`Je n'arrive pas à ${description} — trajet trop long.`)
+      }
+
       const remaining = Math.hypot(dx, dz)
-      if (remaining <= HOP_DISTANCE) return
+      // Découper n'a d'intérêt que si le reste du trajet dépasse nettement un bond :
+      // sinon on enchaîne un bond puis une approche d'un ou deux blocs, soit deux
+      // navigations là où une suffit — et deux occasions de s'enliser.
+      if (remaining <= MIN_TRIP_TO_SPLIT) return
 
       // Contournement latéral après un échec.
       //

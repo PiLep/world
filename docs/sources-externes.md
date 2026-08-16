@@ -37,8 +37,7 @@ Par ordre d'intérêt pour la suite :
 
 | Piste | Pourquoi |
 | --- | --- |
-| [`mineflayer-movement`](https://github.com/PrismarineJS/mineflayer#third-party-plugins) | remplacerait la couche de déplacement, seul vrai point faible restant |
-| [`minecraft-mcp-server`](https://github.com/PrismarineJS/mineflayer#third-party-plugins) | serveur MCP mineflayer : donne directement des outils à un LLM, cible de la phase 2 |
+| [`minecraft-mcp-server`](https://github.com/yuniko-software/minecraft-mcp-server) | serveur MCP mineflayer : donne directement des outils à un LLM, cible de la phase 2. Repose sur le même pathfinder, donc n'améliorera pas la fiabilité des déplacements |
 | [`mineflayer-statemachine`](https://github.com/PrismarineJS/mineflayer-statemachine) | comportements composés — utile en phase 4 pour les rôles |
 | [`prismarine-viewer`](https://github.com/PrismarineJS/prismarine-viewer) | vue par bot, complément de BlueMap pour le dashboard |
 | [`mineflayer-web-inventory`](https://github.com/imharvol/mineflayer-web-inventory) | inventaire dans le dashboard |
@@ -50,6 +49,15 @@ Correctif communautaire repéré et **non appliqué** : un garde dans `getMoveJu
 (`movements.js`, ~ligne 315) qui évite de tenter un saut sans surface d'atterrissage.
 Il touche le même fichier que le patch Mindcraft — vérifier qu'ils ne se contredisent
 pas avant de l'ajouter.
+
+## Écarté après lecture
+
+[`mineflayer-movement`](https://github.com/firejoust/mineflayer-movement) — semblait
+la piste évidente pour remplacer la couche de déplacement. Son README la disqualifie :
+elle est **complémentaire** du pathfinder, pas un remplacement, et « should not be used
+where accuracy is critical (Ie. getting to a specific coordinate) », peu fiable sur
+longue distance. Conçue pour le PVP et le suivi de joueur. Ne pas y revenir sans
+raison nouvelle.
 
 ## Bogues amont qui nous concernent
 
