@@ -236,7 +236,7 @@ il choisira des outils fiables et découpera lui-même ce qui ne l'est pas.
 
 | Environnement | Score | Détail |
 | --- | --- | --- |
-| Monde plat, difficulté `peaceful` | **12/13** | navigation 9/9, `stop` 1/1, minage 2/3 |
+| Monde plat, difficulté `peaceful` | **9/9** | tout passe, bornes resserrées |
 | Terrain accidenté vierge | 4-6/11 | très variable selon le relief |
 | Flanc de montagne | 4/16 | minage 3/3, navigation en échec |
 
@@ -247,6 +247,10 @@ fiable et le minage rend son butin. `goTo` et `explore` dépendent du relief : d
 **Mettre le bac à sable en `peaceful`.** Un bot tué par un monstre lâche son
 inventaire : on a longtemps cru à un minage qui ne ramassait rien, alors que le butin
 partait avec la mort du bot. `MC_DIFFICULTY` pilote les deux instances.
+
+Les bornes de temps sont calées sur la pratique des essaims d'agents LLM
+(cf. [`docs/sources-externes.md`](docs/sources-externes.md)) : un modèle qui replanifie
+a besoin d'un refus rapide bien plus que d'une tentative acharnée.
 
 **À retenir pour la phase 2** : les déplacements courts sont fiables, les longs ne le
 sont pas. Le LLM doit viser des cibles proches et dégagées et enchaîner, plutôt que

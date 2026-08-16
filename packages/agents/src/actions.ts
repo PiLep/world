@@ -61,9 +61,14 @@ const SEARCH_RADIUS = 64
 /**
  * Au-delà, on considère le trajet perdu. Le pathfinder ne se déclare jamais en
  * échec quand le bot s'englue (typiquement dans l'eau) : sans cette borne, une
- * action ne rend jamais la main — inexploitable pour la boucle LLM de la phase 2.
+ * action ne rend jamais la main — inexploitable pour une boucle LLM.
+ *
+ * Bornes calées sur la pratique des essaims d'agents LLM sur mineflayer, qui
+ * enveloppent chaque primitive (`goto` 8-30 s, `dig` 12 s, `craft` 20 s) pour que
+ * « failures are fast, not 4 minutes ». Un modèle qui replanifie a besoin d'un refus
+ * rapide bien plus que d'une tentative acharnée.
  */
-const NAVIGATION_TIMEOUT_MS = 25_000
+const NAVIGATION_TIMEOUT_MS = 15_000
 /**
  * Budget total d'un déplacement, bonds compris.
  *
@@ -71,9 +76,9 @@ const NAVIGATION_TIMEOUT_MS = 25_000
  * le modèle attend, ne peut rien tenter d'autre, et l'utilisateur croit le bot planté.
  * Mieux vaut un refus net et rapide, que l'appelant peut convertir en autre chose.
  */
-const TRAVEL_BUDGET_MS = 45_000
+const TRAVEL_BUDGET_MS = 30_000
 /** Temps supplémentaire accordé au percement, une fois le pathfinder en échec. */
-const TUNNEL_BUDGET_MS = 20_000
+const TUNNEL_BUDGET_MS = 15_000
 /** Distance à laquelle on considère le percement arrivé à destination. */
 const TUNNEL_ARRIVAL = 3
 
@@ -140,7 +145,7 @@ const ESCAPE_MAX_DEPTH = 24
 const ENCLOSED_HEADROOM = 3
 
 /** Budget de temps par bloc confié à collectblock (trajet + outil + creusage + ramassage). */
-const COLLECT_TIMEOUT_MS = 20_000
+const COLLECT_TIMEOUT_MS = 15_000
 /** Fréquence de vérification de l'état du monde pendant un minage. */
 const COLLECT_POLL_MS = 400
 /** Rayon de récupération des objets tombés après un minage, en blocs. */

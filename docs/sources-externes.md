@@ -76,6 +76,55 @@ raison nouvelle.
   blocage sur un trou de 2 blocs si `allowSprinting` est faux et `allowParkour` vrai.
   Nos deux sont vrais, on est hors du cas — à ne pas casser par inadvertance.
 
+## Retours d'expérience sur les agents LLM + mineflayer
+
+Cherchés avant de miser la phase 2 sur la capacité du modèle à compenser des
+primitives imparfaites. La réponse de terrain est **oui, à condition que le runtime
+soit conçu pour ça**.
+
+### Voyager (NVIDIA), la référence de notre spec
+
+Ne résout pas la navigation non plus. D'après l'analyse de
+[TrueAGI](https://medium.com/trueagi/voyager-for-minecraft-under-the-hood-3e6cc7e3cb25) :
+« Voyager executes skills for a limited amount of time, so it doesn't stay stuck
+forever. However, such cases are not infrequent. For example, Voyager got stuck for
+almost 10 minutes **even using the teleport cheat** (for local movement). »
+
+Sa parade quand le pathfinder échoue est de **se relocaliser et réessayer ailleurs**,
+et c'est codé en dur, pas appris. Autrement dit : l'état de l'art contourne le
+problème, il ne le résout pas. Nos mesures ne traduisent donc pas une faiblesse de
+notre code mais une limite du socle, partagée par tous.
+
+### minecraft-agent-swarm — le plus proche de notre cas
+
+Cinq bots simultanés sur un LLM local ([`gpt-oss:20b`, 200 tok/s sur 32 Go de
+GPU](https://github.com/JesseRWeigel/minecraft-agent-swarm)). Son architecture de
+fiabilité, à reprendre :
+
+- **Bornes emboîtées** : chien de garde de compétence 240 s, d'action 150 s, et chaque
+  primitive enveloppée — `pathfinder.goto` 8-30 s, `bot.dig` 12 s, `bot.craft` 20 s,
+  conteneurs 10 s. Objectif affiché : « failures are fast, not 4 minutes ».
+- **Les échecs sont réinjectés dans le prompt suivant.**
+- **Si la même action échoue deux fois de suite, le bot est forcé de changer
+  d'approche.** C'est le mécanisme qui compense l'imprévisibilité des primitives.
+- **Fail-fast reachability** : une action vérifie qu'elle est bien arrivée avant
+  d'enchaîner, au lieu de dérouler des étapes vouées à l'échec.
+- **Surveillance des cerveaux figés** : comparer l'horodatage de la dernière décision
+  de chaque bot à la dernière ligne de log.
+- Leçon centrale : « a single unbounded await on a server response used to freeze a
+  bot forever ».
+
+### Ce qu'on en retient pour la phase 2
+
+Déjà en place : bornes sur chaque action, compte rendu structuré (`TravelResult`),
+vérification d'arrivée réelle, plusieurs bots par processus.
+
+Reste à faire, côté boucle LLM : réinjecter les échecs dans le prompt, forcer un
+changement d'approche après deux échecs identiques, et surveiller les cerveaux figés.
+
+Nos bornes ont été resserrées pour s'aligner sur cette pratique — un modèle qui
+replanifie a besoin d'un refus rapide bien plus que d'une tentative acharnée.
+
 ## Comment vérifier une montée de version
 
 1. `pnpm mc:probe` — mineflayer sait-il encore parler au serveur ?
