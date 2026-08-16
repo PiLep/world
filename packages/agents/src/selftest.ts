@@ -76,9 +76,9 @@ const SCENARIOS: Scenario[] = [
     run: async (bot, actions) => {
       const target = groundTargetNear(bot, 5, 10)
       if (!target) throw new ActionError('aucune cible proche')
-      await actions.goTo(target.x, target.y + 1, target.z, 2)
-      const gap = bot.entity.position.distanceTo(target)
-      return `à ${gap.toFixed(1)} blocs de la cible`
+      const trip = await actions.goTo(target.x, target.y + 1, target.z, 2)
+      if (!trip.arrived) throw new ActionError(`${trip.travelled} blocs — ${trip.stoppedBy}`)
+      return `à ${bot.entity.position.distanceTo(target).toFixed(1)} blocs de la cible`
     },
   },
   {
@@ -87,9 +87,9 @@ const SCENARIOS: Scenario[] = [
     run: async (bot, actions) => {
       const target = groundTargetNear(bot, 18, 28)
       if (!target) throw new ActionError('aucune cible à cette distance')
-      await actions.goTo(target.x, target.y + 1, target.z, 2)
-      const gap = bot.entity.position.distanceTo(target)
-      return `à ${gap.toFixed(1)} blocs de la cible`
+      const trip = await actions.goTo(target.x, target.y + 1, target.z, 2)
+      if (!trip.arrived) throw new ActionError(`${trip.travelled} blocs — ${trip.stoppedBy}`)
+      return `à ${bot.entity.position.distanceTo(target).toFixed(1)} blocs de la cible`
     },
   },
   {
@@ -100,7 +100,8 @@ const SCENARIOS: Scenario[] = [
       const angle = Math.random() * Math.PI * 2
       const x = Math.round(origin.x + Math.cos(angle) * 18)
       const z = Math.round(origin.z + Math.sin(angle) * 18)
-      await actions.explore(x, z, 3)
+      const trip = await actions.explore(x, z, 3)
+      if (!trip.arrived) throw new ActionError(`${trip.travelled} blocs — ${trip.stoppedBy}`)
       return `déplacé de ${origin.distanceTo(bot.entity.position).toFixed(1)} blocs`
     },
   },
@@ -157,7 +158,7 @@ const SCENARIOS: Scenario[] = [
       const target = groundTargetNear(bot, 20, 30)
       if (!target) throw new ActionError('aucune cible à cette distance')
 
-      const journey = actions.goTo(target.x, target.y + 1, target.z, 2)
+      const journey = actions.goTo(target.x, target.y + 1, target.z, 2).catch(() => undefined)
       await sleep(1500)
       const moving = bot.pathfinder.isMoving()
       actions.stop()

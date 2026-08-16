@@ -22,6 +22,24 @@ const { goals } = pathfinderModule
  * (message destiné à être renvoyé tel quel dans le chat ou au modèle).
  */
 
+/**
+ * Issue d'un déplacement.
+ *
+ * Un outil LLM tout-ou-rien est pauvre : « je n'y arrive pas » ne dit ni jusqu'où le
+ * bot est allé, ni ce qui l'a stoppé, donc le modèle ne peut ni réessayer autrement ni
+ * choisir une autre cible. On rend donc toujours un compte rendu, y compris en cas
+ * d'arrêt prématuré — le terrain empêche parfois d'arriver, jamais de renseigner.
+ */
+export interface TravelResult {
+  readonly arrived: boolean
+  /** Blocs réellement parcourus depuis le point de départ. */
+  readonly travelled: number
+  /** Distance horizontale restant jusqu'à la cible. */
+  readonly remaining: number
+  /** Ce qui a interrompu la progression, quand le bot n'est pas arrivé. */
+  readonly stoppedBy?: string
+}
+
 /** Échec « attendu » d'une action — à afficher, pas à faire remonter en crash. */
 export class ActionError extends Error {
   override readonly name = 'ActionError'
@@ -198,12 +216,11 @@ export class BotActions {
   constructor(private readonly bot: Bot) {}
 
   /** Se rend à des coordonnées absolues, à `range` blocs près. */
-  async goTo(x: number, y: number, z: number, range = 1): Promise<void> {
+  async goTo(x: number, y: number, z: number, range = 1): Promise<TravelResult> {
     const description = `atteindre ${Math.round(x)} ${Math.round(y)} ${Math.round(z)}`
     // Même découpage que `explore` : au-delà d'une douzaine de blocs, un objectif
     // unique fait tourner le pathfinder en rond au lieu d'échouer franchement.
-    await this.approachInHops(x, z, description)
-    await this.navigate(new goals.GoalNear(x, y, z, range), description)
+    return this.travel(x, z, description, () => new goals.GoalNear(x, y, z, range))
   }
 
   /**
@@ -213,10 +230,44 @@ export class BotActions {
    * Y précis rend l'objectif inatteignable dès que le terrain monte ou descend, et
    * le bot s'épuise à chercher un chemin qui n'existe pas.
    */
-  async explore(x: number, z: number, range = 4): Promise<void> {
+  async explore(x: number, z: number, range = 4): Promise<TravelResult> {
     const description = `explorer vers ${Math.round(x)} ${Math.round(z)}`
-    await this.approachInHops(x, z, description)
-    await this.navigate(new goals.GoalNearXZ(x, z, range), description)
+    return this.travel(x, z, description, () => new goals.GoalNearXZ(x, z, range))
+  }
+
+  /**
+   * Tronc commun des déplacements : bonds, approche finale, et compte rendu.
+   *
+   * N'échoue que sur interruption ou erreur d'appel. Un terrain infranchissable rend
+   * un résultat `arrived: false` renseigné, pas une exception : c'est ce qui permet à
+   * l'appelant de décider la suite au lieu de subir un échec opaque.
+   */
+  private async travel(
+    x: number,
+    z: number,
+    description: string,
+    finalGoal: () => goalTypes.Goal,
+  ): Promise<TravelResult> {
+    const origin = this.bot.entity.position.clone()
+    const report = (stoppedBy?: string): TravelResult => {
+      const here = this.bot.entity.position
+      return {
+        arrived: stoppedBy === undefined,
+        travelled: Number(origin.distanceTo(here).toFixed(1)),
+        remaining: Number(Math.hypot(x - here.x, z - here.z).toFixed(1)),
+        ...(stoppedBy === undefined ? {} : { stoppedBy }),
+      }
+    }
+
+    try {
+      await this.approachInHops(x, z, description)
+      await this.navigate(finalGoal(), description)
+      return report()
+    } catch (error) {
+      if (isPathInterrupted(error)) throw error
+      if (error instanceof ActionError) return report(error.message)
+      throw error
+    }
   }
 
   /**
@@ -324,10 +375,10 @@ export class BotActions {
   }
 
   /** Rejoint un joueur (ou un autre bot) à portée de vue. */
-  async goToPlayer(username: string, range = 2): Promise<void> {
+  async goToPlayer(username: string, range = 2): Promise<TravelResult> {
     const target = this.requirePlayerEntity(username)
     const { x, y, z } = target.position
-    await this.navigate(new goals.GoalNear(x, y, z, range), `rejoindre ${username}`)
+    return this.travel(x, z, `rejoindre ${username}`, () => new goals.GoalNear(x, y, z, range))
   }
 
   /**

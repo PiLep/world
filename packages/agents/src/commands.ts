@@ -1,6 +1,6 @@
 import type { Bot } from 'mineflayer'
 
-import { ActionError, BotActions, isPathInterrupted } from './actions.js'
+import { ActionError, BotActions, isPathInterrupted, type TravelResult } from './actions.js'
 
 /**
  * Pilotage du bot par le chat Minecraft (phase 1).
@@ -22,6 +22,12 @@ interface Command {
   readonly usage: string
   readonly description: string
   readonly run: (ctx: CommandContext) => void | Promise<void>
+}
+
+/** Rend compte d'un déplacement, y compris quand il n'a pas abouti. */
+function describeTravel(trip: TravelResult): string {
+  if (trip.arrived) return 'Arrivé.'
+  return `Je me suis arrêté à ${trip.remaining} blocs du but (${trip.travelled} parcourus) — ${trip.stoppedBy}`
 }
 
 /** Limite du chat Minecraft ; au-delà le serveur rejette le message. */
@@ -52,8 +58,8 @@ const COMMANDS: Record<string, Command> = {
     description: 'me faire venir vers toi',
     run: async ({ actions, sender, reply }) => {
       reply(`J'arrive, ${sender}.`)
-      await actions.goToPlayer(sender)
-      reply('Me voilà.')
+      const trip = await actions.goToPlayer(sender)
+      reply(trip.arrived ? 'Me voilà.' : describeTravel(trip))
     },
   },
 
@@ -63,8 +69,7 @@ const COMMANDS: Record<string, Command> = {
     run: async ({ actions, args, reply }) => {
       const [x, y, z] = parseCoords(args)
       reply(`En route vers ${x} ${y} ${z}.`)
-      await actions.goTo(x, y, z)
-      reply('Arrivé.')
+      reply(describeTravel(await actions.goTo(x, y, z)))
     },
   },
 
@@ -78,8 +83,7 @@ const COMMANDS: Record<string, Command> = {
         throw new ActionError('Coordonnées invalides. Ex : explore 200 -150')
       }
       reply(`Je pars vers ${x} ${z}.`)
-      await actions.explore(x!, z!)
-      reply('Arrivé.')
+      reply(describeTravel(await actions.explore(x!, z!)))
     },
   },
 

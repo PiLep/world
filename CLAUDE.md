@@ -295,6 +295,17 @@ infinie face à un bloc incassable).
 des bonds courts. `goTo` court passe, `goTo` moyen et `explore` restent à 0/3 sur
 terrain accidenté.
 
+### Les déplacements rendent un compte rendu
+
+`goTo`, `explore` et `goToPlayer` retournent un `TravelResult`
+(`arrived`, `travelled`, `remaining`, `stoppedBy`) au lieu d'échouer en tout-ou-rien.
+Un terrain infranchissable n'est plus une exception opaque : l'appelant sait jusqu'où
+le bot est allé et ce qui l'a stoppé, donc il peut réessayer autrement, viser plus
+près, ou creuser. C'est la forme qu'attend un outil LLM.
+
+Ces méthodes ne lèvent plus que sur interruption (une consigne en remplace une autre)
+ou erreur d'appel (joueur invisible, coordonnées invalides).
+
 ### Contournement latéral
 
 Après un blocage, le pathfinder recalcule **le même chemin** : rien n'a changé dans le
