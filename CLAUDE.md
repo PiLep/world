@@ -63,6 +63,36 @@ interfaces on port 8100 » dans les logs) — c'est le conteneur qui l'isole. D'
 `BLUEMAP_PORT=25567` : on déplace son serveur web dans la plage qui passe. Toute
 nouvelle brique qui doit être joignable de l'extérieur devra faire pareil.
 
+### ⚠️ `CRAFTY_SERVER_ID` désigne quel serveur ?
+
+**À vérifier avant toute commande Crafty.** Le `.env` a longtemps porté l'identifiant
+de **banana** (`00fa2e5d-…`), pas celui de MineSociety (`23da003b-…`) — reliquat
+d'avant la création de l'instance. Or `pnpm crafty:provision` réécrit
+`server.properties` et redémarre le serveur qu'on lui désigne : lancé tel quel, il
+reconfigurait le monde joué de 462 Mo qu'on s'interdit de toucher. Rien n'est arrivé
+uniquement parce que banana était éteint.
+
+Le contrôle, à faire avant d'agir :
+
+```bash
+curl -sk -H "Authorization: Bearer $CRAFTY_TOKEN" "$CRAFTY_URL/api/v2/servers" \
+  | jq -r '.data[] | "\(.server_id)  \(.server_name)  port=\(.server_port)"'
+```
+
+### Console : l'endpoint `stdin` veut du texte brut
+
+`POST /api/v2/servers/{id}/stdin` attend la commande **en corps de requête texte**,
+pas en JSON. Envoyer `{"command":"list"}` renvoie `{"status":"ok"}` — et écrit
+littéralement `{"command":"list"}` dans la console, où le serveur répond « Unknown or
+incomplete command ». Le `ok` ne dit que « transmis », jamais « exécuté » : **la seule
+vérification qui vaut est le journal du serveur.**
+
+```bash
+curl -sk -X POST -H "Authorization: Bearer $CRAFTY_TOKEN" \
+  -H 'Content-Type: text/plain' --data-binary 'list' \
+  "$CRAFTY_URL/api/v2/servers/$CRAFTY_SERVER_ID/stdin"
+```
+
 ### Particularités de l'API fichiers de Crafty
 
 Trois pièges, tous rencontrés, tous encodés dans `scripts/provision-crafty.mjs` :
@@ -85,6 +115,7 @@ docs/sources-externes.md   Dépendances de l'écosystème, bogues amont, pistes 
 scripts/offline-uuid.mjs   UUID hors-ligne pour whitelist/ops
 scripts/provision-crafty.mjs  Provisionne l'instance MineSociety sur l'Umbrel
 packages/agents/           Bots Mineflayer
+packages/llm-router/       Passage unique vers les modèles de langage
 ```
 
 Packages à créer au fil de la roadmap, pas avant : `packages/memory-api` (phase 3),
@@ -110,6 +141,10 @@ pnpm mc:uuid           # UUID hors-ligne à déclarer côté serveur
 pnpm mc:selftest       # banc d'essai des actions (il creuse : bac à sable de préférence)
                        #   SELFTEST_RUNS=2 pour raccourcir
                        #   SELFTEST_WARMUP_MS=14000 pour repositionner le bot avant
+pnpm mc:mineprobe      # pourquoi le bot n'arrive-t-il pas à miner tel bloc ?
+                       #   pnpm mc:mineprobe spruce_log 20
+pnpm llm:probe         # les modèles répondent-ils, et en combien de temps ?
+                       #   LLM_PROBE_RUNS=5 pour affiner la médiane
 pnpm crafty:provision  # (re)met l'instance Umbrel en conformité — idempotent
                        #   --dry-run pour voir le plan sans rien changer
 pnpm dev:bot           # lance le bot en watch
@@ -390,6 +425,303 @@ Documentés parce qu'ils coûtent une soirée chacun, et que les types publiés 
   repérés comme exports nommés. `import { goals }` compile et explose au runtime —
   passer par l'export par défaut.
 
+## La boucle de décision — `packages/agents/src/brain.ts`
+
+Observer, choisir un outil, l'exécuter, consigner, recommencer. Toute l'intelligence
+est dans le modèle ; tout ce qui doit être fiable est dans `BotActions`.
+
+Démarrage : renseigner `BOT_GOAL` dans `.env` et lancer `pnpm dev:bot`. Vide, les
+bots se connectent et attendent les commandes du chat — comportement de la phase 1,
+utile pour observer sans dépenser d'appels. `!stop` reprend la main à tout moment.
+
+Outils exposés au modèle : `mine`, `craft`, `clearArea`, `buildHouse`, `place`,
+`goTo`, `explore`, `done`. La raison de chaque geste est **dite dans le chat** :
+c'est ce qui rend une session lisible depuis le jeu.
+
+`place(block, x, y, z)` est le seul outil de pose unitaire, et c'est par lui que
+passent la porte, le coffre, l'établi et les torches. Sans lui, le modèle savait
+monter des murs mais rien y installer.
+
+Les bornes de tour sont **par outil** (`TURN_BUDGET_MS`) : 200 s pour une maison
+entière, 20 s pour une fabrication. Une borne unique coupait forcément la
+construction au milieu — même raisonnement que les bornes par voie du routeur.
+
+Les dimensions hors plage sont **serrées, pas refusées** : le modèle a perdu un tour
+entier sur « la taille doit être un entier entre 3 et 9 », pour une intention
+parfaitement claire.
+
+### `bot.on('error')` ne suffit pas à garder le processus en vie
+
+Documenté ici parce que le contraire l'était : le gestionnaire d'agents installe un
+`bot.on('error')` pour qu'une chute n'emporte pas les autres bots. **Ça ne couvre
+pas tout.** Le minuteur de keepalive de minecraft-protocol lève depuis une promesse
+que personne n'attend ; Node ne voit pas un événement `error` mais un rejet non
+capturé, et tue le processus.
+
+Mesuré en session : « client timed out after 30000 milliseconds » a emporté le bot
+**et sa reconnexion**, pour une coupure passagère — précisément le cas que le
+gestionnaire existe pour absorber. D'où les garde-fous `unhandledRejection` et
+`uncaughtException` dans `index.ts` : on journalise, on ne meurt pas, l'événement
+`end` déclenche la reconnexion normale.
+
+**Effet de bord non résolu** : à la reconnexion, un nouveau `Brain` est construit,
+donc le journal et le chantier en cours sont perdus. La mission redémarre de zéro.
+Il faudra les faire survivre à une reconnexion quand les sessions s'allongeront.
+
+### Donner de la connaissance, pas des interdits
+
+Première version : une liste de blocs interdits en dur, pour empêcher les murs en
+terre. Mauvaise réponse — ça masque le problème au lieu de le résoudre, et ça ne
+s'étend à rien. Le prompt système porte donc une section **« ce que tu sais du jeu »** :
+recettes et ratios (1 bûche → 4 planches), le fait qu'une pioche est requise pour que
+la pierre rende quoi que ce soit, et le rôle réel de la terre — matériau de dépannage,
+pas de mur. Le bot peut toujours poser de la terre ; il sait maintenant ce que ça vaut.
+
+Ce que ça a réparé rétroactivement : le bot minait de la pierre à mains nues pendant
+des tours entiers. Les blocs cassaient, rien ne tombait. Ce n'était pas un défaut de
+navigation, c'était de l'ignorance des règles du jeu.
+
+### `craft` compte des objets, pas des opérations
+
+`bot.craft(recipe, n)` exécute *n fois* la recette. Un joueur — et un modèle — pense
+« 24 planches », pas « 6 opérations ». `BotActions.craft()` convertit donc :
+`craft(oak_planks, 24)` consomme 6 bûches et rend 24 planches. Sans cette conversion,
+le modèle demandait 8 planches et en obtenait 8 fois trop, ou pas assez.
+
+C'est le levier de vitesse le plus fort de tous : **×4 sur le matériau** pour un seul
+tour de fabrication, là où abattre quatre arbres prend quatre tours.
+
+Trois mécanismes, tous repris des essaims mineflayer existants :
+
+- **Les échecs sont réinjectés** dans l'observation du tour suivant. Vérifié en jeu :
+  le bot a tenté de bâtir avec un inventaire vide, a lu `plus de oak_log en poche`, et
+  a basculé sur le minage tout seul au tour d'après.
+- **Deux échecs identiques retirent l'outil fautif** pour un tour, et font passer la
+  décision de la voie `decide` à la voie `plan` — on ne paie la réflexion que quand
+  le réflexe a échoué deux fois.
+- **Tout est borné** : 40 tours, 20 minutes de mission, et surtout **75 s par tour**.
+
+### Le piège des bornes qui se cumulent
+
+Les primitives ont chacune leur borne, mais elles s'additionnent : `mine` s'accorde
+15 s par bloc, donc `mine(stone, 16)` immobilise la mission quatre minutes. Mesuré au
+premier essai sur l'Umbrel — **191 s sans le moindre signe de vie**, alors que la
+boucle est censée rendre la main toutes les quelques secondes.
+
+D'où la borne par tour, et le plafond de 4 blocs minés par tour : `4 × 15 s = 60 s`
+reste sous les 75 s, si bien que c'est la borne de `mine` qui parle en premier, avec
+son motif utile, plutôt que le couperet générique du tour.
+
+**Règle générale** : quand une borne en enveloppe une autre, vérifier que l'intérieure
+expire la première. Sinon le message d'échec est toujours le moins informatif des deux.
+
+### `mine` visait des troncs en pleine hauteur — `pnpm mc:mineprobe`
+
+Cinq campagnes de suite, le bot n'a jamais réussi à abattre un `spruce_log`. Trois
+hypothèses successives — distance, budget, filtres — toutes fausses. La sonde
+`pnpm mc:mineprobe <bloc> [rayon]` a tranché en un lancement :
+
+```
+   distance   Δy   position
+        5.0    3   27 73 12
+        5.7    4   27 74 12
+        6.5    5   27 75 12
+        7.1    0   22 70 7     ← premier tronc atteignable
+```
+
+`findBlocks` trie en **distance 3D**, donc un tronc à cinq blocs de haut passe avant
+un tronc au sol à sept blocs. `mine` prenait les trois plus proches : les trois
+étaient en pleine hauteur, sans aucune position au sol d'où les atteindre. Le bot ne
+sait pas grimper — il ne renonce pas pour autant, il tourne autour de l'arbre jusqu'à
+expiration du budget. Les cibles sont désormais filtrées sur `MINE_REACH_UP` /
+`MINE_REACH_DOWN` (±2 blocs).
+
+**Deux leçons de méthode**, plus utiles que le correctif :
+
+- Après trois hypothèses fausses, écrire la sonde coûte moins cher qu'une quatrième
+  intuition. Elle reste ensuite dans le dépôt.
+- La première version de cette sonde concluait sur la **distribution** (« 20 cibles
+  sur 40 sont en hauteur, donc la plupart sont accessibles ») et disait le contraire
+  de la vérité. Ce qui compte n'est pas la moyenne mais **ce que l'outil sélectionne**
+  : 3 sur 3. Mesurer la tête, pas la moyenne.
+
+### Le rayon de recherche, coût caché d'un minage
+
+`mine` cherchait ses cibles à **64 blocs**. Mesuré : le bot repérait un arbre à
+quarante blocs et partait à pied, si bien que le tour entier passait en trajet — le
+point faible connu — sans qu'un seul bloc soit miné. Le symptôme (« trop long ») ne
+désignait ni le minage ni le budget, mais la distance.
+
+Le rayon est donc **borné à 20 blocs pour la boucle** (`MINE_RADIUS`), le défaut large
+restant pour les commandes manuelles. Soit il y a de quoi travailler sur place, soit
+le refus arrive en une seconde et le modèle décide d'un déplacement — action bornée et
+renseignée, au lieu d'un trek caché dans un minage.
+
+**Le motif général de la session** : trois fois de suite, un symptôme lisible
+(« trop long ») a désigné la mauvaise cause. Une borne dit *qu'*une action a échoué,
+jamais *pourquoi*. Chaque fois, la réponse était de rendre le compte rendu plus
+précis, pas de desserrer la borne.
+
+### `buildHouse` : chiffrer avant de poser, et restreindre le vocabulaire
+
+Le défaut qui produisait le plus de dégâts n'était aucun bug : c'était de laisser le
+modèle bâtir **par morceaux**. Il posait quinze blocs, tombait en panne de matériau,
+partait en chercher, dérivait vers un autre site, et rien n'aboutissait — trois
+demi-structures à trois endroits pour une soirée. Deux décisions ont répondu à ça :
+
+- **`buildOutline` et `buildSlab` sont retirés du vocabulaire du modèle.** Ils
+  survivent comme rouages internes. Il ne dispose que de `buildHouse`, tout ou rien.
+- **`buildHouse` chiffre le reste à faire et refuse de poser un seul bloc** si
+  l'inventaire ne couvre pas. Il rend le manque exact : « il reste 11 × cobblestone
+  à poser (12 déjà debout sur 23), je n'en ai que 3 ». Un refus chiffré vaut mieux
+  qu'un demi-mur.
+
+Pas de plancher : le sol en tient lieu. Une dalle au niveau du terrain se heurtait
+au sol existant, que `clearArea` refuse de creuser — à raison, pour que le bot ne
+tombe pas dans son chantier. Supprimer le plancher supprime la contradiction.
+
+La toiture se pose **des bords vers le centre** : en partant du milieu, la première
+tuile n'a rien contre quoi s'appuyer.
+
+#### Trois bugs à connaître, tous nés d'une précaution raisonnable
+
+**Déblayer défaisait.** `buildHouse` déblaie le volume avant de bâtir — nécessaire
+face au relief — mais ce volume contient les murs. Chaque appel démolissait donc les
+blocs du passage précédent. Symptôme : **11 murs, 0 toit, trois appels de suite, à
+l'identique.** Un plateau parfaitement stable est un signal, pas une coïncidence.
+`clearArea` accepte désormais un matériau à épargner.
+
+**Le devis ignorait l'existant.** Il chiffrait la maison entière à chaque relance :
+23 blocs réclamés quand 12 étaient debout et qu'il n'en manquait qu'une dizaine. Le
+chantier se bloquait sur un chiffre faux. C'est le pendant du bug précédent — deux
+façons d'ignorer le travail déjà fait, l'une en le détruisant, l'autre en refusant
+de le compter.
+
+**Une correction périphérique ne survit pas à une extraction.** Le niveau d'approche
+avait été corrigé dans `buildSlab` (seul le centre *horizontal* compte ; viser la
+hauteur de l'ouvrage envoie le bot dans le sol). En extrayant `buildCells` comme
+noyau commun, l'ancien comportement est revenu par le chemin partagé. Le correctif
+vit maintenant dans `buildCells`, à l'endroit unique où passent murs, dalles et toit.
+
+#### Le plafond qui reste : l'approvisionnement
+
+Aucun correctif de la soirée ne l'a touché, et c'est lui qui décide. Le bot récolte
+**2 blocs par cycle de deux tours** ; une maison de 3 côtés coûte 23 blocs, une de 5
+en coûte 55. À ce rythme, un bâtiment complet est hors de portée d'une mission de
+40 tours. Les pistes, par ordre d'effet :
+
+1. **Abattre un arbre entier** — demande de savoir grimper, chantier en soi. C'est le
+   correctif de fond.
+2. **Suivre l'avancement dans le harnais** (murs 3/14, toit 9/9), comme le devis.
+3. **Filtrer les fabrications hors sujet** — mesuré, le bot a fabriqué 18 bâtons et
+   un bouton en bois, consommant les planches qui lui ont manqué ensuite.
+
+À savoir pour les mesures : **les cycles de test consomment le stock du monde.** La
+pierre du bot est passée de 79 à 17 au fil d'une quinzaine de relances, ce qui a
+faussé les derniers essais. Repartir d'un inventaire connu avant de conclure.
+
+### Une enceinte se centre une fois pour toutes
+
+`buildOutline` sans coordonnées se centre **là où le bot se tient**. Quand le modèle
+lit « des blocs sont hors de portée », se décale et relance, le centre se décale avec
+lui : il commence une deuxième cabane à côté de la première. Observé en jeu — 4 blocs
+hors de portée au premier passage, 12 au suivant, le compte montant au lieu de
+descendre. Le compte rendu rappelle donc le centre employé, à repasser tel quel.
+
+### Dire au modèle ce qu'il a, pas seulement ce qui manque
+
+Mesuré : le bot a miné 6 `acacia_log` puis a voulu bâtir en `spruce_log`. L'échec
+disait « plus de spruce_log », et il est reparti chercher du spruce — deux tours
+perdus. Les messages d'échec de matériau listent donc maintenant **l'inventaire réel**.
+Un refus qui ne dit que ce qui manque invite à redemander autre chose d'absent.
+
+## Routage des modèles — `packages/llm-router`
+
+Passage obligé vers les modèles : **aucun bot n'appelle une API directement**. Un
+seul endroit pour changer de fournisseur, mesurer les coûts et borner les échecs.
+
+L'appelant décrit son besoin, jamais le fournisseur. Quatre voies câblées dans
+`ROUTES` (`config.ts`), qui sont surtout **quatre horloges** — c'est la fréquence
+d'appel qui détermine tout le reste :
+
+| Tâche | Modèle | Réflexion | Rythme | Pour quoi |
+| --- | --- | --- | --- | --- |
+| `decide` | `deepseek-v4-flash` | **coupée** | ~1 s, dans la boucle | que fait le bot maintenant |
+| `plan` | `deepseek-v4-flash` | effort `high` | à la demande | sortir d'un blocage, découper un objectif |
+| `strategize` | `deepseek-v4-flash` | effort `max` | **hors boucle** | où fonder, quoi bâtir, dans quel ordre |
+| `narrate` | `claude-opus-5` | adaptative | rare | nommer un lieu, écrire la chronique |
+
+La règle qui tombe de la mesure : **la réflexion appartient aux tâches de fond**.
+Elle ne coûte presque rien en argent, beaucoup en latence, et énormément en
+imprévisibilité — ce qui la rend inutilisable dans la boucle et parfaitement adaptée
+hors d'elle.
+
+Cette répartition **inverse celle de la spec** (local pour le routinier, Claude pour
+le complexe). DeepSeek Flash coûte ~50× moins cher que Claude en sortie, ce qui lui
+prend le seul argument du modèle local ; et 16 Go de VRAM ne suffisent pas là où le
+projet de référence en demande 32 pour 5 bots. Le local reste une option de repli
+hors-ligne, pas un pilier.
+
+### Latence mesurée — et pourquoi les bornes sont par voie
+
+`pnpm llm:probe` au 16/08/2026, depuis la France vers `api.deepseek.com` :
+
+| Voie | Médiane | Étendue | Sortie | Coût/appel | Borne |
+| --- | --- | --- | --- | --- | --- |
+| `decide` sans réflexion | **1,2 s** | 1,0 – 1,4 s | 26 – 58 tok | $0,000028 | 15 s |
+| `decide` effort `low` | 8,9 s | 3,8 – 16,9 s | 340 – 1756 tok | $0,00030 | — |
+| `plan` effort `high` | 7,8 s | 3,4 – 37,1 s | 253 – 3765 tok | $0,00030 | 90 s |
+| `strategize` effort `max` | 82 s | 34,6 – 161,2 s | 2958 – 12766 tok | $0,0027 | 300 s |
+
+Trois choses à en retenir :
+
+**La réflexion coûte en latence, pas en argent.** Sur `decide` elle multipliait la
+latence par sept et la variance par vingt, pour un choix contraint entre cinq actions
+où elle n'apportait rien. Coupée par défaut ; `LLM_DECIDE_THINKING=on` la rallume si
+une mesure dit le contraire.
+
+**C'est la variance qui tue une boucle, pas la moyenne.** `plan` a une médiane
+honnête de 7,8 s mais grimpe à 37 s sans prévenir. Un appelant doit le traiter comme
+asynchrone : le bot fait quelque chose de sûr pendant ce temps, il n'attend pas.
+
+**Les bornes sont par voie, dans `ROUTES`.** Une borne globale est forcément fausse
+pour quelqu'un — les 60 s qui servaient partout au départ tuaient `strategize` à tous
+les coups. `LLM_TIMEOUT_MS` et `LLM_BUDGET_MS` restent disponibles pour forcer toutes
+les voies, mais c'est un outil d'expérimentation, pas un réglage de production.
+
+Projection : 5 bots, une décision toutes les 10 s → **~0,05 $/h**, un demi-dollar
+pour une nuit de dix heures. Une tâche stratégique toutes les cinq minutes ajoute
+0,03 $/h. Le budget n'est pas le sujet.
+
+Deux pièges vus à la mesure, tous deux corrigés dans le code :
+
+- **Le plafond de tokens inclut la réflexion.** À 1 024 tokens, `decide` échouait une
+  fois sur deux : la réflexion mangeait le budget et le json sortait tronqué. Ça
+  remontait en « JSON.parse a échoué », ce qui envoie chercher du mauvais côté — d'où
+  le test explicite de `finish_reason === 'length'`, qui nomme le vrai problème.
+- **Les tentatives ratées sont facturées.** Le routeur cumule donc la consommation de
+  toutes les tentatives dans le coût rendu, pas seulement celle qui a réussi.
+
+- `complete()` — texte libre.
+- `completeJson()` — sortie structurée **validée**. Claude applique le JSON Schema
+  nativement ; DeepSeek ne sait pas le faire et le reçoit décrit dans son prompt. La
+  fonction `parse` fournie par l'appelant est donc la seule garantie réelle : lever
+  dedans renvoie l'erreur au modèle et redemande.
+- `stats()` — tokens et coûts cumulés, par tâche et par modèle. Les tentatives ratées
+  sont facturées, donc comptées.
+
+Deux bornes, même logique que pour les déplacements : `LLM_TIMEOUT_MS` par appel et
+`LLM_BUDGET_MS` pour l'appel entier, reprises comprises. Un modèle qui met trois
+minutes à répondre « je ne sais pas » bloque la boucle du bot.
+
+**Le prompt système est le préfixe mis en cache** — chez DeepSeek il fait passer
+l'entrée de 0,14 $ à 0,0028 $ le million. N'y mettre que du stable : pas
+d'horodatage, pas de position. Tout ce qui change à chaque appel va dans `messages`.
+
+Les pièges d'API des deux fournisseurs (absence de `json_schema` chez DeepSeek,
+paramètres d'échantillonnage rejetés, tarifs heures pleines/creuses) sont dans
+[`docs/sources-externes.md`](docs/sources-externes.md).
+
 ## Conventions
 
 - **Langue** : identifiants en anglais ; commentaires, docs et commits en français
@@ -398,9 +730,9 @@ Documentés parce qu'ils coûtent une soirée chacun, et que les types publiés 
   d'abstraction avant d'avoir deux cas d'usage réels.
 - **Tests** : sur la logique métier de la mémoire du monde uniquement. Ne pas tester
   Mineflayer ni le réseau.
-- **LLM** : à partir de la phase 2, toute interaction LLM passe par un module
-  `llm-router` unique — jamais d'appel direct à une API depuis un bot. Il porte le
-  choix local/API et le logging tokens/coûts.
+- **LLM** : toute interaction LLM passe par `packages/llm-router` — jamais d'appel
+  direct à une API depuis un bot. Il porte le choix du fournisseur et le logging
+  tokens/coûts.
 - **Secrets** : jamais en dur, jamais commités. Tout passe par `.env` (gitignoré),
   documenté dans `.env.example`.
 - **Itération** : chaque phase tourne de bout en bout avant de passer à la suivante.

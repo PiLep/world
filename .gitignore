@@ -4,6 +4,9 @@ dist/
 
 .env
 .env.local
+# Sauvegardes ponctuelles du .env : elles contiennent les mêmes secrets que lui,
+# et le motif `.env` seul ne les couvre pas.
+.env.backup-*
 
 # Données runtime du serveur Minecraft (monté dans le conteneur)
 infra/paper/data/

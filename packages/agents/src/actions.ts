@@ -40,6 +40,43 @@ export interface TravelResult {
   readonly stoppedBy?: string
 }
 
+/**
+ * Issue d'une construction.
+ *
+ * Même principe que `TravelResult` : une pose ratée sur trente n'est pas un échec,
+ * et le modèle a besoin de savoir *ce qui* a manqué — des matériaux, de la place,
+ * ou un terrain qui refuse la pose — pour corriger plutôt que répéter.
+ */
+export interface BuildResult {
+  readonly placed: number
+  readonly requested: number
+  /** Positions déjà occupées, comptées comme acquises et non comme des échecs. */
+  readonly alreadyThere: number
+  /** Positions hors de portée depuis là où se tient le bot. */
+  readonly outOfReach: number
+  /** L'inventaire s'est vidé en cours de route. */
+  readonly outOfMaterial: boolean
+  readonly stoppedBy?: string
+}
+
+/** Ce que coûte une maison, en blocs du matériau choisi. */
+export interface HouseBill {
+  readonly walls: number
+  readonly roof: number
+  readonly total: number
+}
+
+export interface HouseResult {
+  readonly bill: HouseBill
+  /** Blocs manquants en poche. Non nul, rien n'a été posé — c'est délibéré. */
+  readonly missing: number
+  readonly wallsPlaced: number
+  readonly roofPlaced: number
+  readonly doorPlaced: boolean
+  readonly finished: boolean
+  readonly stoppedBy?: string
+}
+
 /** Échec « attendu » d'une action — à afficher, pas à faire remonter en crash. */
 export class ActionError extends Error {
   override readonly name = 'ActionError'
@@ -144,12 +181,69 @@ const ESCAPE_MAX_DEPTH = 24
 /** En deçà de ce dégagement au-dessus de la tête, le bot est considéré enfermé. */
 const ENCLOSED_HEADROOM = 3
 
+/**
+ * Portée de pose, en blocs.
+ *
+ * Le serveur rejette une pose au-delà d'environ 5 blocs ; on se donne une marge
+ * pour que le bot n'ait pas à se replacer au bloc près — chaque déplacement est
+ * une occasion de se coincer, et c'est le point faible mesuré.
+ */
+const PLACE_REACH = 3.5
+/**
+ * `bot.placeBlock` peut ne jamais se résoudre : même remède que pour le minage.
+ *
+ * Serré à 1,5 s après mesure. Une pose réussie est un aller-retour réseau — deux
+ * cents millisecondes. Ce délai ne sert donc qu'aux poses qui **échouent en
+ * silence**, et sa vraie fonction est de les abandonner vite : à 5 s, une dalle de
+ * 25 blocs dont la moitié échoue épuisait tout le budget de construction pour
+ * quatre blocs posés. Le coût d'un échec pèse ici plus lourd que celui d'un succès.
+ */
+const PLACE_TIMEOUT_MS = 1_500
+/**
+ * Budget d'une construction.
+ *
+ * Mesuré sur l'Umbrel : une pose coûte ~1,5 s (rotation du regard, confirmation
+ * serveur, vérification), donc une enceinte de trente blocs dépasse la borne de
+ * tour du cerveau et se fait couper avec un message inutile. On borne ici, plus
+ * bas, pour que ce soit **ce** compte rendu qui parle — il dit ce qui reste à faire.
+ */
+const BUILD_BUDGET_MS = 55_000
+/**
+ * Délai laissé au serveur pour confirmer la pose avant vérification.
+ *
+ * Serré volontairement : c'est le coût par bloc qui décide si une enceinte se bâtit
+ * en un tour ou en trois. La vérification qui suit rattrape les cas où le serveur
+ * n'a pas encore répondu — au pire un bloc est compté manquant et reposé au tour
+ * suivant, ce qui est sans conséquence puisque la construction est idempotente.
+ */
+const PLACE_SETTLE_MS = 80
+/** Borne d'une fabrication. Comme `dig` et `placeBlock`, elle peut ne pas revenir. */
+const CRAFT_TIMEOUT_MS = 8_000
+/** Blocs qu'une pose peut remplacer sans dommage. */
+const REPLACEABLE = new Set(['air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'snow'])
+/** Distance en deçà de laquelle poser un bloc emmurerait le bot lui-même. */
+const SELF_CLEARANCE = 1.2
+
 /** Budget de temps par bloc confié à collectblock (trajet + outil + creusage + ramassage). */
 const COLLECT_TIMEOUT_MS = 15_000
 /** Fréquence de vérification de l'état du monde pendant un minage. */
 const COLLECT_POLL_MS = 400
 /** Rayon de récupération des objets tombés après un minage, en blocs. */
 const DROP_PICKUP_RADIUS = 12
+/** Temps accordé au ramassage, en plus du budget de minage lui-même. */
+const DROP_PICKUP_TIMEOUT_MS = 6_000
+/** Borne d'un creusage isolé pendant un déblaiement. */
+const DIG_TIMEOUT_MS = 4_000
+/**
+ * Hauteur maximale d'une cible de minage au-dessus des pieds du bot.
+ *
+ * Deux blocs : le sommet de sa propre taille. Au-delà il faudrait grimper, ce que
+ * le bot ne sait pas faire — et il n'échoue pas franchement pour autant, il tourne
+ * autour de l'arbre jusqu'à ce que le budget expire.
+ */
+const MINE_REACH_UP = 2
+/** Profondeur maximale d'une cible sous les pieds, pour ne pas se creuser un puits. */
+const MINE_REACH_DOWN = 2
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -480,23 +574,45 @@ export class BotActions {
    * On ne garde ici que ce qui nous est propre : ne pas creuser son propre sol, et
    * rendre un décompte vérifié dans le monde plutôt que déclaré.
    */
-  async mine(blockName: string, count = 1): Promise<number> {
+  async mine(
+    blockName: string,
+    count = 1,
+    /**
+     * Rayon de recherche des cibles.
+     *
+     * Le défaut ratisse large, ce qui convient à une commande manuelle. Une boucle
+     * d'agent doit le resserrer : mesuré, chercher à 64 blocs fait partir le bot en
+     * trek de quarante blocs, et c'est le trajet — le point faible connu — qui
+     * consomme tout le budget du tour. Mieux vaut un refus immédiat « rien à
+     * proximité », que le modèle convertit en déplacement explicite.
+     */
+    maxDistance = SEARCH_RADIUS,
+  ): Promise<number> {
     const blockType = this.bot.registry.blocksByName[blockName]
     if (!blockType) {
       throw new ActionError(`Bloc inconnu : « ${blockName} »`)
     }
 
+    const feet = Math.floor(this.bot.entity.position.y)
+
     const targets = this.bot
-      .findBlocks({ matching: blockType.id, maxDistance: SEARCH_RADIUS, count: count * 4 })
+      .findBlocks({ matching: blockType.id, maxDistance, count: count * 8 })
       .filter((pos) => !this.wouldTrapBot(pos) && this.isExposed(pos))
+      // Écarter ce qui est hors d'atteinte depuis le sol. `findBlocks` trie en
+      // distance 3D, si bien qu'un tronc à cinq blocs de haut passe avant un tronc
+      // au sol à sept blocs — et le bot, qui ne sait pas grimper, tournait autour
+      // de l'arbre jusqu'à expiration du budget. Mesuré par `pnpm mc:mineprobe` :
+      // les trois cibles les plus proches étaient à Δy +3, +4 et +5.
+      .filter((pos) => pos.y - feet >= -MINE_REACH_DOWN && pos.y - feet <= MINE_REACH_UP)
       .slice(0, count)
       .map((pos) => this.bot.blockAt(pos))
       .filter((block): block is NonNullable<typeof block> => block !== null)
 
     if (targets.length === 0) {
       throw new ActionError(
-        `Aucun bloc « ${blockName} » dégagé à ${SEARCH_RADIUS} blocs — ` +
-          `il y en a peut-être, mais enfouis.`,
+        `Aucun bloc « ${blockName} » dégagé à ${maxDistance} blocs — ` +
+          `soit il n'y en a pas ici, soit ils sont enfouis. Déplace-toi vers un endroit ` +
+          `où il y en a, puis réessaie.`,
       )
     }
 
@@ -560,6 +676,694 @@ export class BotActions {
       )
     }
     return mined
+  }
+
+  /** Contenu de l'inventaire, regroupé par type de bloc ou d'objet. */
+  inventory(): { name: string; count: number }[] {
+    const totals = new Map<string, number>()
+    for (const item of this.bot.inventory.items()) {
+      totals.set(item.name, (totals.get(item.name) ?? 0) + item.count)
+    }
+    return [...totals].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count)
+  }
+
+  /**
+   * Pose un bloc à des coordonnées absolues.
+   *
+   * Trois précautions que mineflayer ne prend pas : ne pas s'emmurer soi-même, ne
+   * pas croire la promesse sur parole (comme pour `dig`, elle se résout aussi quand
+   * rien n'a été posé), et se rapprocher seulement si c'est nécessaire — chaque
+   * déplacement est une occasion de se coincer.
+   */
+  async place(
+    blockName: string,
+    x: number,
+    y: number,
+    z: number,
+    /**
+     * Autorise un déplacement pour se mettre à portée. Coupé pendant une
+     * construction : un `goTo` par bloc, c'est trente occasions de se coincer et
+     * un budget explosé. Mieux vaut bâtir ce qui est à portée et laisser
+     * l'appelant se replacer.
+     */
+    allowTravel = true,
+  ): Promise<boolean> {
+    const target = new Vec3Ctor(Math.floor(x), Math.floor(y), Math.floor(z))
+    const blockType = this.bot.registry.blocksByName[blockName]
+    if (!blockType) throw new ActionError(`Bloc inconnu : « ${blockName} »`)
+
+    const existing = this.bot.blockAt(target)
+    if (existing && existing.type === blockType.id) return true
+    if (existing && !REPLACEABLE.has(existing.name)) {
+      throw new ActionError(
+        `En ${target.x} ${target.y} ${target.z} il y a déjà ${existing.name} — il faut le miner d'abord.`,
+      )
+    }
+
+    // Le centre du bloc visé, comparé aux pieds et à la tête du bot.
+    const centre = target.offset(0.5, 0.5, 0.5)
+    const feet = this.bot.entity.position
+    if (centre.distanceTo(feet) < SELF_CLEARANCE || centre.distanceTo(feet.offset(0, 1, 0)) < SELF_CLEARANCE) {
+      throw new ActionError(`Je suis moi-même en ${target.x} ${target.y} ${target.z} — je ne peux pas m'y murer.`)
+    }
+
+    if (!this.hasItem(blockName)) {
+      // Dire ce qui manque ne suffit pas : mesuré, le modèle redemande alors un
+      // autre bloc absent. Lui rappeler ce qu'il a le fait basculer du premier coup.
+      throw new ActionError(`Je n'ai pas de ${blockName} en poche. ${this.describeInventory()}`)
+    }
+
+    if (centre.distanceTo(feet) > PLACE_REACH) {
+      if (!allowTravel) {
+        throw new ActionError(`${target.x} ${target.y} ${target.z} est hors de ma portée d'ici.`)
+      }
+      const trip = await this.goTo(target.x, target.y, target.z, Math.floor(PLACE_REACH))
+      if (!trip.arrived) {
+        throw new ActionError(
+          `Je n'ai pas pu m'approcher de ${target.x} ${target.y} ${target.z} (${trip.stoppedBy ?? 'trajet interrompu'}).`,
+        )
+      }
+    }
+
+    // Une pose a besoin d'un bloc d'appui : on cherche un voisin plein, et la face
+    // par laquelle l'atteindre. Sans appui, il n'y a rien contre quoi poser.
+    const reference = this.findSupport(target)
+    if (!reference) {
+      throw new ActionError(
+        `Rien contre quoi poser en ${target.x} ${target.y} ${target.z} — il faut un bloc adjacent.`,
+      )
+    }
+
+    await this.equipBlock(blockName)
+
+    // Viser d'abord, en forçant la rotation instantanée. `placeBlock` oriente
+    // sinon le regard en douceur, ce qui coûte plusieurs ticks par bloc — sur une
+    // enceinte de trente blocs, c'est la différence entre un tour et trois.
+    await this.bot.lookAt(centre, true)
+
+    // Sans `finally`, on fuirait un minuteur par bloc posé — soit des dizaines
+    // par campement, qui maintiendraient le processus éveillé pour rien.
+    const expiry = this.expireAt(Date.now() + PLACE_TIMEOUT_MS)
+    try {
+      await Promise.race([this.bot.placeBlock(reference.block, reference.face), expiry.signal])
+    } catch (error) {
+      if (isPathInterrupted(error)) throw error
+      // On ne relaie pas encore l'échec : seule la vérification ci-dessous fait foi.
+    } finally {
+      expiry.stop()
+    }
+
+    await sleep(PLACE_SETTLE_MS)
+    return this.bot.blockAt(target)?.type === blockType.id
+  }
+
+  /**
+   * Bâtit l'enceinte d'un carré : quatre murs, une ouverture en guise de porte.
+   *
+   * Volontairement déterministe. Faire choisir chaque bloc par le modèle
+   * coûterait une seconde et un appel par bloc, pour une décision qui n'en est
+   * pas une — le modèle décide *quoi* bâtir et *où*, la primitive l'exécute.
+   * C'est la même répartition que pour les déplacements.
+   */
+  async buildOutline(
+    blockName: string,
+    cx: number,
+    cy: number,
+    cz: number,
+    size: number,
+    height: number,
+  ): Promise<BuildResult> {
+    if (!Number.isInteger(size) || size < 3 || size > 9) {
+      throw new ActionError('La taille doit être un entier entre 3 et 9.')
+    }
+    if (!Number.isInteger(height) || height < 1 || height > 4) {
+      throw new ActionError('La hauteur doit être un entier entre 1 et 4.')
+    }
+
+    const half = Math.floor(size / 2)
+    const [ox, oy, oz] = [Math.floor(cx), Math.floor(cy), Math.floor(cz)]
+    const positions: Vec3[] = []
+
+    for (let dy = 0; dy < height; dy += 1) {
+      for (let dx = -half; dx <= half; dx += 1) {
+        for (let dz = -half; dz <= half; dz += 1) {
+          // Seul le pourtour : l'intérieur reste vide, c'est un abri, pas un bloc.
+          if (Math.abs(dx) !== half && Math.abs(dz) !== half) continue
+          // Une ouverture sur deux blocs de haut au milieu du mur nord, sinon le
+          // bot se retrouve enfermé dans ce qu'il vient de bâtir.
+          if (dz === -half && dx === 0 && dy < 2) continue
+          positions.push(new Vec3Ctor(ox + dx, oy + dy, oz + dz))
+        }
+      }
+    }
+
+    return this.buildCells(blockName, positions, new Vec3Ctor(ox, oy, oz))
+  }
+
+  /**
+   * Remplit un carré plein à un seul niveau : un sol, ou un toit.
+   *
+   * `buildOutline` ne fait que les murs. Un bâtiment digne de ce nom a aussi un
+   * plancher et une couverture — sans quoi ce n'est qu'un enclos.
+   */
+  async buildSlab(
+    blockName: string,
+    cx: number,
+    cy: number,
+    cz: number,
+    size: number,
+  ): Promise<BuildResult> {
+    if (!Number.isInteger(size) || size < 3 || size > 9) {
+      throw new ActionError('La taille doit être un entier entre 3 et 9.')
+    }
+
+    const half = Math.floor(size / 2)
+    const [ox, oy, oz] = [Math.floor(cx), Math.floor(cy), Math.floor(cz)]
+    const positions: Vec3[] = []
+
+    for (let dx = -half; dx <= half; dx += 1) {
+      for (let dz = -half; dz <= half; dz += 1) {
+        positions.push(new Vec3Ctor(ox + dx, oy, oz + dz))
+      }
+    }
+
+    // Se placer au **niveau où le bot se tient**, jamais à celui de la dalle. Seul
+    // le centre horizontal compte : un plancher se pose depuis le dessus, un toit
+    // depuis l'intérieur, et la portée verticale (± 3 blocs) couvre les deux.
+    //
+    // Première version : on visait le niveau de la dalle. Pour un plancher en
+    // y = 69 le bot devait donc rejoindre un point situé dans le sol — trajet
+    // impossible, zéro bloc posé, et un compte rendu qui accusait les murs de
+    // barrer le passage. Le commentaire disait déjà la bonne règle ; le code
+    // faisait l'inverse.
+    const standing = Math.round(this.bot.entity.position.y)
+    return this.buildCells(blockName, positions, new Vec3Ctor(ox, standing, oz))
+  }
+
+  /**
+   * Chiffre ce que coûte une maison, avant d'en poser le premier bloc.
+   *
+   * Pas de plancher : le sol en tient lieu. Une dalle au niveau du terrain se
+   * heurtait systématiquement au sol existant — que `clearArea` refuse de creuser,
+   * à raison, pour que le bot ne tombe pas dans son chantier. Supprimer le plancher
+   * supprime la contradiction, et un abri posé sur la terre ferme reste un abri.
+   */
+  static houseBill(size: number, height: number): HouseBill {
+    const perimeter = 4 * size - 4
+    // Deux blocs retirés pour l'ouverture de la porte.
+    const walls = perimeter * height - 2
+    const roof = size * size
+    return { walls, roof, total: walls + roof }
+  }
+
+  /**
+   * Bâtit une maison entière en un appel : murs, toiture, et la porte si elle est
+   * en poche.
+   *
+   * **Elle chiffre avant de commencer et refuse de poser quoi que ce soit tant que
+   * l'inventaire ne couvre pas le total.** C'est tout l'objet de cette primitive.
+   * Construire au fil de l'eau produisait des chantiers abandonnés : le bot posait
+   * quinze blocs, tombait en panne de matériau, repartait en chercher, dérivait
+   * vers un autre site, et rien n'était jamais fini. Un refus chiffré — « il te
+   * manque 47 planches » — vaut mieux qu'un demi-mur.
+   */
+  async buildHouse(
+    blockName: string,
+    cx: number,
+    cy: number,
+    cz: number,
+    size = 5,
+    height = 2,
+  ): Promise<HouseResult> {
+    if (!Number.isInteger(size) || size < 3 || size > 9) {
+      throw new ActionError('La taille doit être un entier entre 3 et 9.')
+    }
+    if (!Number.isInteger(height) || height < 2 || height > 4) {
+      throw new ActionError('La hauteur des murs doit être un entier entre 2 et 4.')
+    }
+
+    const bill = BotActions.houseBill(size, height)
+    const inStock = this.countItem(blockName)
+
+    // Déduire ce qui est déjà debout. Sans ça, le devis réclame la maison entière
+    // à chaque relance : mesuré, il exigeait 23 blocs alors que 12 étaient posés
+    // et qu'il n'en manquait qu'une dizaine — le chantier se bloquait sur un
+    // chiffre faux. Un devis doit chiffrer le reste à faire, pas le total initial.
+    const standing = this.countStanding(blockName, cx, cy, cz, size, height)
+    const stillNeeded = Math.max(bill.total - standing, 0)
+
+    if (inStock < stillNeeded) {
+      return {
+        bill,
+        missing: stillNeeded - inStock,
+        wallsPlaced: 0,
+        roofPlaced: 0,
+        doorPlaced: false,
+        finished: false,
+        stoppedBy:
+          `il reste ${stillNeeded} × ${blockName} à poser` +
+          (standing > 0 ? ` (${standing} déjà debout sur ${bill.total})` : '') +
+          ` et je n'en ai que ${inStock}. Récolte les ${stillNeeded - inStock} manquants d'abord — ` +
+          `je ne pose rien tant que le compte n'y est pas.`,
+      }
+    }
+
+    const half = Math.floor(size / 2)
+    const [ox, oy, oz] = [Math.floor(cx), Math.floor(cy), Math.floor(cz)]
+    // Les murs partent d'un bloc au-dessus du sol : le terrain sert de plancher.
+    const base = oy + 1
+    const roofLevel = base + height
+
+    // Dégager le volume avant de bâtir, sinon chaque mur bute sur le relief —
+    // mais en épargnant le matériau de construction, sous peine de démolir le
+    // travail des appels précédents et de plafonner indéfiniment.
+    await this.clearArea(ox, base, oz, size, height + 1, blockName).catch(() => undefined)
+
+    const walls = await this.buildOutline(blockName, ox, base, oz, size, height)
+
+    // Toiture des bords vers le centre : chaque tuile s'appuie sur la précédente,
+    // alors qu'en partant du milieu la première n'a rien contre quoi se poser.
+    const roofCells: Vec3[] = []
+    for (let dx = -half; dx <= half; dx += 1) {
+      for (let dz = -half; dz <= half; dz += 1) {
+        roofCells.push(new Vec3Ctor(ox + dx, roofLevel, oz + dz))
+      }
+    }
+    roofCells.sort(
+      (a, b) =>
+        Math.max(Math.abs(b.x - ox), Math.abs(b.z - oz)) -
+        Math.max(Math.abs(a.x - ox), Math.abs(a.z - oz)),
+    )
+    const roof = await this.buildCells(blockName, roofCells, new Vec3Ctor(ox, base, oz), 'given')
+
+    // La porte va dans l'ouverture que `buildOutline` a laissée, côté nord.
+    let doorPlaced = false
+    const door = this.bot.inventory.items().find((item) => item.name.endsWith('_door'))
+    if (door) {
+      doorPlaced = await this.place(door.name, ox, base, oz - half).catch(() => false)
+    }
+
+    const finished = walls.placed + walls.alreadyThere >= bill.walls && roof.placed + roof.alreadyThere >= bill.roof
+
+    return {
+      bill,
+      missing: 0,
+      wallsPlaced: walls.placed,
+      roofPlaced: roof.placed,
+      doorPlaced,
+      finished,
+      ...(walls.stoppedBy ?? roof.stoppedBy
+        ? { stoppedBy: walls.stoppedBy ?? roof.stoppedBy }
+        : {}),
+    }
+  }
+
+  /**
+   * Noyau commun de toute construction : approche, ordre de pose, bornes.
+   *
+   * Extrait quand `buildSlab` est apparu — deux usages réels, donc l'abstraction
+   * se justifie. Tout ce qui a été appris à la dure vit ici : se placer au centre
+   * une fois plutôt qu'un trajet par bloc, poser du plus proche au plus loin, et
+   * rendre un compte rendu qui distingue « plus de matériau », « hors de portée »
+   * et « budget écoulé ».
+   */
+  private async buildCells(
+    blockName: string,
+    positions: Vec3[],
+    centre: Vec3,
+    /**
+     * `nearest` pose du plus proche au plus loin — le défaut, qui maximise ce qui
+     * se fait à portée. `given` respecte l'ordre reçu, indispensable pour un toit :
+     * chaque tuile a besoin d'un appui, donc il faut partir des murs et progresser
+     * vers le centre, sans quoi la première pose n'a rien contre quoi s'accrocher.
+     */
+    order: 'nearest' | 'given' = 'nearest',
+  ): Promise<BuildResult> {
+    // Seul le centre **horizontal** sert à se placer. La hauteur reçue est celle
+    // de l'ouvrage — base des murs, niveau d'une dalle — jamais un endroit où l'on
+    // peut se tenir : viser `centre.y` demandait au bot de rejoindre un point situé
+    // un bloc au-dessus du sol, ou dans le sol. Corrigé une première fois dans
+    // `buildSlab` seulement ; le même défaut est réapparu par le chemin partagé,
+    // d'où la correction ici, à l'endroit unique où tout le monde passe.
+    const [ox, oz] = [centre.x, centre.z]
+    const oy = Math.round(this.bot.entity.position.y)
+
+    // Se placer au centre d'abord : de là, tout le pourtour d'un carré de 5 est à
+    // moins de trois blocs, donc à portée. Depuis un coin, le mur opposé ne l'est
+    // pas — observé en jeu, le bot relançait indéfiniment en laissant les cinq
+    // mêmes blocs « hors de portée » parce qu'il ne se déplaçait jamais. Un seul
+    // trajet court ici vaut mieux qu'un par bloc, et mieux qu'aucun.
+    if (this.bot.entity.position.distanceTo(centre) > 1.5) {
+      const trip = await this.goTo(ox, oy, oz, 1)
+      if (!trip.arrived) {
+        // Renoncer franchement plutôt que poser trois blocs depuis dehors.
+        //
+        // Observé en jeu : à mi-parcours, les murs déjà debout enferment le bot à
+        // l'extérieur et l'ouverture se trouve de l'autre côté. Il posait alors
+        // zéro bloc en signalant six « hors de portée », compte rendu dont le
+        // modèle ne pouvait rien tirer — il relançait à l'identique. Nommer
+        // l'obstacle lui laisse au moins le choix de contourner ou de percer.
+        return {
+          placed: 0,
+          requested: positions.length,
+          alreadyThere: 0,
+          outOfReach: positions.length,
+          outOfMaterial: false,
+          stoppedBy:
+            `je n'arrive pas à rejoindre le centre ${ox} ${oy} ${oz} ` +
+            `(${trip.stoppedBy ?? 'trajet interrompu'}) — les murs déjà posés me barrent ` +
+            `peut-être le passage. Fais le tour jusqu'à l'ouverture, ou mine un bloc du mur.`,
+        }
+      }
+    }
+
+    // Du plus proche au plus loin : à budget épuisé ou à portée limitée, ce qui
+    // est bâti l'est autour du bot plutôt qu'éparpillé.
+    if (order === 'nearest') {
+      const feet = this.bot.entity.position
+      positions.sort((a, b) => a.distanceTo(feet) - b.distanceTo(feet))
+    }
+
+    const deadline = Date.now() + BUILD_BUDGET_MS
+    let placed = 0
+    let alreadyThere = 0
+    let outOfReach = 0
+    let stoppedBy: string | undefined
+
+    for (const position of positions) {
+      if (!this.hasItem(blockName)) {
+        return {
+          placed,
+          requested: positions.length,
+          alreadyThere,
+          outOfReach,
+          outOfMaterial: true,
+          stoppedBy: `plus de ${blockName}. ${this.describeInventory()}`,
+        }
+      }
+      if (Date.now() > deadline) {
+        return {
+          placed,
+          requested: positions.length,
+          alreadyThere,
+          outOfReach,
+          outOfMaterial: false,
+          stoppedBy: 'budget de temps atteint — relance pour poursuivre, le déjà-bâti est conservé',
+        }
+      }
+      try {
+        const before = this.bot.blockAt(position)
+        const wasThere = before?.name === blockName
+        // Pas de trajet par bloc : hors de portée, on saute et on le signale.
+        const ok = await this.place(blockName, position.x, position.y, position.z, false)
+        if (wasThere) alreadyThere += 1
+        else if (ok) placed += 1
+      } catch (error) {
+        if (isPathInterrupted(error)) throw error
+        const message = error instanceof Error ? error.message : String(error)
+        if (message.includes('hors de ma portée')) {
+          outOfReach += 1
+          continue
+        }
+        // Un mur troué reste un mur : on note la cause et on continue le tour.
+        stoppedBy ??= message
+      }
+    }
+
+    return {
+      placed,
+      requested: positions.length,
+      alreadyThere,
+      outOfReach,
+      outOfMaterial: false,
+      ...(stoppedBy ? { stoppedBy } : {}),
+    }
+  }
+
+  /**
+   * Fabrique un objet, comme un joueur ouvrirait sa grille d'artisanat.
+   *
+   * C'est le geste qui manquait le plus : une bûche donne **quatre** planches, donc
+   * fabriquer multiplie par quatre ce qu'on peut bâtir avec le même minage. Sans ça
+   * le bot passe son temps à abattre des arbres et bâtit en terre faute de mieux.
+   *
+   * Les recettes 2×2 se font à la main ; les 3×3 exigent un établi à portée, qu'on
+   * cherche automatiquement plutôt que d'en faire une contrainte de plus pour le modèle.
+   */
+  async craft(itemName: string, count = 1): Promise<number> {
+    const itemType = this.bot.registry.itemsByName[itemName]
+    if (!itemType) throw new ActionError(`Objet inconnu : « ${itemName} »`)
+
+    const before = this.countItem(itemName)
+
+    let recipes = this.bot.recipesFor(itemType.id, null, 1, null)
+    let table: ReturnType<Bot['findBlock']> = null
+
+    if (recipes.length === 0) {
+      const tableType = this.bot.registry.blocksByName['crafting_table']
+      table = tableType
+        ? this.bot.findBlock({ matching: tableType.id, maxDistance: PLACE_REACH + 1 })
+        : null
+      if (table) recipes = this.bot.recipesFor(itemType.id, null, 1, table)
+    }
+
+    const recipe = recipes[0]
+    if (!recipe) {
+      // Distinguer « il me manque des ingrédients » de « il me faut un établi » :
+      // `recipesFor` tient compte de l'inventaire, `recipesAll` non. Sans cette
+      // distinction le refus évoquait toujours l'établi, et le modèle partait en
+      // chercher un alors qu'il lui manquait simplement du bois — deux tours perdus
+      // à chaque fois. Un message qui nomme la mauvaise cause est pire que muet.
+      const existsByHand = this.bot.recipesAll(itemType.id, null, null).length > 0
+      const reason = existsByHand
+        ? "il me manque les ingrédients"
+        : "cette recette demande un établi à portée, et je n'en ai pas"
+      throw new ActionError(
+        `Je ne peux pas fabriquer ${itemName} : ${reason}. ${this.describeInventory()}`,
+      )
+    }
+
+    // `count` est ici un **nombre d'objets voulus**, pas un nombre d'opérations
+    // d'artisanat — c'est ainsi qu'un joueur y pense, et le modèle aussi : il
+    // demande « 24 planches », pas « 6 fois la recette ». Une opération rend
+    // souvent plusieurs objets (4 planches par bûche), d'où la conversion.
+    const perOperation = recipe.result?.count ?? 1
+    const operations = Math.max(1, Math.ceil(count / perOperation))
+
+    const expiry = this.expireAt(Date.now() + CRAFT_TIMEOUT_MS)
+    try {
+      await Promise.race([this.bot.craft(recipe, operations, table ?? undefined), expiry.signal])
+    } catch (error) {
+      if (isPathInterrupted(error)) throw error
+      // Comme pour `dig`, seul l'inventaire après coup fait foi.
+    } finally {
+      expiry.stop()
+    }
+
+    const gained = this.countItem(itemName) - before
+    if (gained <= 0) {
+      throw new ActionError(`Je n'ai rien réussi à fabriquer. ${this.describeInventory()}`)
+    }
+    return gained
+  }
+
+  /**
+   * Blocs du bon matériau déjà en place aux emplacements de la maison.
+   *
+   * Compte les mêmes cases que `buildHouse` bâtira — pourtour sur `height`
+   * niveaux, moins l'ouverture, plus la toiture — pour que le devis porte sur le
+   * reste à faire et non sur le total.
+   */
+  private countStanding(
+    blockName: string,
+    cx: number,
+    cy: number,
+    cz: number,
+    size: number,
+    height: number,
+  ): number {
+    const half = Math.floor(size / 2)
+    const [ox, oy, oz] = [Math.floor(cx), Math.floor(cy), Math.floor(cz)]
+    const base = oy + 1
+    let standing = 0
+
+    for (let dy = 0; dy < height; dy += 1) {
+      for (let dx = -half; dx <= half; dx += 1) {
+        for (let dz = -half; dz <= half; dz += 1) {
+          if (Math.abs(dx) !== half && Math.abs(dz) !== half) continue
+          if (dz === -half && dx === 0 && dy < 2) continue
+          if (this.bot.blockAt(new Vec3Ctor(ox + dx, base + dy, oz + dz))?.name === blockName) {
+            standing += 1
+          }
+        }
+      }
+    }
+
+    const roofLevel = base + height
+    for (let dx = -half; dx <= half; dx += 1) {
+      for (let dz = -half; dz <= half; dz += 1) {
+        if (this.bot.blockAt(new Vec3Ctor(ox + dx, roofLevel, oz + dz))?.name === blockName) {
+          standing += 1
+        }
+      }
+    }
+
+    return standing
+  }
+
+  private countItem(name: string): number {
+    return this.bot.inventory
+      .items()
+      .filter((item) => item.name === name)
+      .reduce((total, item) => total + item.count, 0)
+  }
+
+  /**
+   * Dégage un volume : tout ce qui dépasse dans l'emprise est cassé et ramassé.
+   *
+   * Le geste qui manquait. Un joueur aplanit avant de bâtir ; le bot, lui, posait
+   * ses murs dans le relief et se heurtait à « il y a déjà dirt » ou « je ne peux
+   * pas m'y murer » — deux symptômes du même oubli. Dégager d'abord supprime les
+   * deux, et rend le terrain habitable au sens propre.
+   *
+   * Le sol sous les pieds n'est jamais touché : le bot tomberait dans son chantier.
+   */
+  async clearArea(
+    cx: number,
+    cy: number,
+    cz: number,
+    size: number,
+    height: number,
+    /**
+     * Matériau à épargner.
+     *
+     * Sans lui, `buildHouse` se sabotait : il déblayait le volume des murs avant
+     * de bâtir, donc démolissait à chaque appel les blocs du passage précédent.
+     * Résultat mesuré, deux fois de suite à l'identique : 11 murs posés, 0 toit,
+     * et un chantier qui n'avançait jamais. Déblayer ne doit pas défaire.
+     */
+    except?: string,
+  ): Promise<BuildResult> {
+    if (!Number.isInteger(size) || size < 3 || size > 9) {
+      throw new ActionError('La taille doit être un entier entre 3 et 9.')
+    }
+    if (!Number.isInteger(height) || height < 1 || height > 4) {
+      throw new ActionError('La hauteur doit être un entier entre 1 et 4.')
+    }
+
+    const half = Math.floor(size / 2)
+    const [ox, oy, oz] = [Math.floor(cx), Math.floor(cy), Math.floor(cz)]
+
+    const centre = new Vec3Ctor(ox, oy, oz)
+    if (this.bot.entity.position.distanceTo(centre) > 1.5) {
+      await this.goTo(ox, oy, oz, 1).catch(() => undefined)
+    }
+
+    const targets: Vec3[] = []
+    for (let dy = 0; dy < height; dy += 1) {
+      for (let dx = -half; dx <= half; dx += 1) {
+        for (let dz = -half; dz <= half; dz += 1) {
+          targets.push(new Vec3Ctor(ox + dx, oy + dy, oz + dz))
+        }
+      }
+    }
+
+    const feet = this.bot.entity.position
+    targets.sort((a, b) => a.distanceTo(feet) - b.distanceTo(feet))
+
+    const deadline = Date.now() + BUILD_BUDGET_MS
+    let cleared = 0
+    let outOfReach = 0
+    let stoppedBy: string | undefined
+
+    for (const position of targets) {
+      if (Date.now() > deadline) {
+        stoppedBy = 'budget de temps atteint — relance pour poursuivre le déblaiement'
+        break
+      }
+
+      const block = this.bot.blockAt(position)
+      if (!block || REPLACEABLE.has(block.name)) continue
+      // Ne pas défaire ce qu'on est en train de bâtir.
+      if (except !== undefined && block.name === except) continue
+      // Un bloc incassable arrête `dig` indéfiniment (bogue amont connu).
+      if (block.hardness === null) continue
+
+      const blockCentre = position.offset(0.5, 0.5, 0.5)
+      if (blockCentre.distanceTo(this.bot.entity.position) > PLACE_REACH) {
+        outOfReach += 1
+        continue
+      }
+      // Ne jamais creuser sous soi : le bot tomberait dans son propre chantier.
+      if (position.equals(this.bot.entity.position.floored().offset(0, -1, 0))) continue
+
+      try {
+        await this.bot.tool.equipForBlock(block, {})
+        await Promise.race([this.bot.dig(block), this.expireAfterMs(DIG_TIMEOUT_MS)])
+        // `dig` se résout aussi quand elle est interrompue : seul le monde fait foi.
+        if (this.bot.blockAt(position)?.name !== block.name) cleared += 1
+      } catch (error) {
+        if (isPathInterrupted(error)) throw error
+        stoppedBy ??= error instanceof Error ? error.message : String(error)
+      }
+    }
+
+    await this.collectNearbyDrops()
+
+    return {
+      placed: cleared,
+      requested: targets.length,
+      alreadyThere: 0,
+      outOfReach,
+      outOfMaterial: false,
+      ...(stoppedBy ? { stoppedBy } : {}),
+    }
+  }
+
+  /** Rejet après un délai, sans le `stop()` que `expireAt` n'expose pas ici. */
+  private expireAfterMs(ms: number): Promise<never> {
+    return new Promise((_, reject) => {
+      setTimeout(() => reject(new ActionError('trop long')), ms).unref()
+    })
+  }
+
+  private hasItem(name: string): boolean {
+    return this.bot.inventory.items().some((item) => item.name === name)
+  }
+
+  /** Phrase toute faite, destinée à être renvoyée au modèle avec l'échec. */
+  private describeInventory(): string {
+    const carried = this.inventory()
+    if (carried.length === 0) return 'Je n’ai rien en poche : il faut miner d’abord.'
+    return `J’ai : ${carried.map((item) => `${item.name} ×${item.count}`).join(', ')}.`
+  }
+
+  private async equipBlock(name: string): Promise<void> {
+    const held = this.bot.heldItem
+    if (held?.name === name) return
+    const item = this.bot.inventory.items().find((candidate) => candidate.name === name)
+    if (!item) throw new ActionError(`Je n'ai pas de ${name} en poche.`)
+    await this.bot.equip(item, 'hand')
+  }
+
+  /** Voisin plein sur lequel appuyer la pose, et la face à viser. */
+  private findSupport(target: Vec3): { block: NonNullable<ReturnType<Bot['blockAt']>>; face: Vec3 } | undefined {
+    // Le sol d'abord : c'est l'appui le plus fiable et le plus naturel.
+    const faces = [
+      new Vec3Ctor(0, -1, 0),
+      new Vec3Ctor(1, 0, 0),
+      new Vec3Ctor(-1, 0, 0),
+      new Vec3Ctor(0, 0, 1),
+      new Vec3Ctor(0, 0, -1),
+      new Vec3Ctor(0, 1, 0),
+    ]
+    for (const face of faces) {
+      const neighbour = this.bot.blockAt(target.plus(face))
+      if (!neighbour || neighbour.boundingBox !== 'block') continue
+      // La face pointe du bloc d'appui vers la cible, soit l'inverse du décalage.
+      return { block: neighbour, face: face.scaled(-1) }
+    }
+    return undefined
   }
 
   /** Interrompt tout déplacement en cours et annule le goal actif. */
@@ -723,7 +1527,11 @@ export class BotActions {
     try {
       await Promise.race([
         this.bot.collectBlock.collect(drops, { ignoreNoPath: true }),
-        sleep(COLLECT_TIMEOUT_MS),
+        // Bien plus court que le budget de minage : ce ramassage s'AJOUTE à lui,
+        // et la somme doit rester sous la borne de tour du cerveau. À 15 s, un
+        // `mine` de 4 blocs totalisait exactement 75 s et se faisait couper par le
+        // tour, avec un message générique au lieu du sien.
+        sleep(DROP_PICKUP_TIMEOUT_MS),
       ])
     } catch (error) {
       if (isPathInterrupted(error)) throw error

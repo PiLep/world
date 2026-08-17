@@ -25,6 +25,14 @@ export interface BotConfig extends ServerTarget {
   /** Premier pseudo — pratique pour les outils mono-bot (sonde, banc d'essai). */
   readonly username: string
   readonly commandPrefix: string
+  /**
+   * Objectif confié au cerveau, en langage naturel.
+   *
+   * Absent, les bots se connectent et attendent les commandes du chat — c'est le
+   * comportement de la phase 1, qu'on garde pour pouvoir observer sans dépenser
+   * d'appels de modèle.
+   */
+  readonly goal?: string
 }
 
 function requireEnv(key: string): string {
@@ -69,11 +77,14 @@ export function loadConfig(): BotConfig {
     throw new Error('Aucun pseudo de bot : renseigner BOT_USERNAMES ou BOT_USERNAME.')
   }
 
+  const goal = process.env.BOT_GOAL?.trim()
+
   return {
     ...loadServerTarget(),
     version: requireEnv('MC_VERSION'),
     usernames,
     username: usernames[0]!,
     commandPrefix: process.env.BOT_COMMAND_PREFIX?.trim() || '!',
+    ...(goal ? { goal } : {}),
   }
 }

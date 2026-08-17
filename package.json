@@ -15,6 +15,8 @@
     "mc:probe": "pnpm --filter @minesociety/agents probe",
     "mc:uuid": "node scripts/offline-uuid.mjs",
     "mc:selftest": "pnpm --filter @minesociety/agents selftest",
+    "mc:mineprobe": "pnpm --filter @minesociety/agents mineprobe",
+    "llm:probe": "pnpm --filter @minesociety/llm-router probe",
     "crafty:provision": "node scripts/provision-crafty.mjs",
     "sandbox:up": "docker compose up -d",
     "sandbox:down": "docker compose down",

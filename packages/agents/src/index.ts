@@ -3,6 +3,7 @@ import process from 'node:process'
 import { createBot, type Bot } from 'mineflayer'
 
 import { BotActions, configurePathfinder, installBotPlugins } from './actions.js'
+import { Brain } from './brain.js'
 import { commandNames, registerChatCommands } from './commands.js'
 import { loadConfig } from './config.js'
 
@@ -34,6 +35,8 @@ const STAGGER_MS = 5_000
 
 let shuttingDown = false
 const connected = new Map<string, Bot>()
+/** Cerveaux en cours, pour pouvoir les arrêter proprement à l'extinction. */
+const brains = new Map<string, Brain>()
 
 function manage(username: string): void {
   const log = (...parts: unknown[]) => console.log(`[${username}]`, ...parts)
@@ -52,8 +55,9 @@ function manage(username: string): void {
     })
     connected.set(username, bot)
 
+    const actions = new BotActions(bot)
     installBotPlugins(bot)
-    registerChatCommands(bot, new BotActions(bot), config.commandPrefix)
+    registerChatCommands(bot, actions, config.commandPrefix)
 
     bot.once('spawn', async () => {
       // `spawn` ne garantit pas que le monde soit chargé : sans cette attente, les
@@ -64,7 +68,18 @@ function manage(username: string): void {
 
       const { x, y, z } = bot.entity.position
       log(`apparu en ${x.toFixed(0)} ${y.toFixed(0)} ${z.toFixed(0)}`)
-      bot.chat(`${username} en ligne. ${config.commandPrefix}help pour la liste.`)
+
+      if (!config.goal) {
+        bot.chat(`${username} en ligne. ${config.commandPrefix}help pour la liste.`)
+        return
+      }
+
+      // Un objectif est confié : le cerveau prend la main. Les commandes du chat
+      // restent actives — `!stop` reste le moyen de reprendre le contrôle.
+      const brain = new Brain(bot, actions, config.goal)
+      brains.set(username, brain)
+      bot.once('end', () => brain.halt())
+      brain.run().catch((error: unknown) => log('cerveau interrompu :', error))
     })
 
     bot.on('kicked', (reason) => log('expulsé :', reason))
@@ -90,6 +105,7 @@ function shutdown(signal: string): void {
   shuttingDown = true
 
   console.log(`${signal} reçu, déconnexion de ${connected.size} bot(s)…`)
+  for (const brain of brains.values()) brain.halt()
   for (const bot of connected.values()) bot.quit('arrêt demandé')
   setTimeout(() => process.exit(0), SHUTDOWN_GRACE_MS)
 }
@@ -97,6 +113,26 @@ function shutdown(signal: string): void {
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => shutdown(signal))
 }
+
+/**
+ * Filet de dernier recours contre les erreurs hors `EventEmitter`.
+ *
+ * `bot.on('error')` ne couvre pas tout : le minuteur de keepalive de
+ * minecraft-protocol lève depuis une promesse que personne n'attend, et Node tue
+ * alors le processus. Mesuré en session : « client timed out after 30000
+ * milliseconds » a emporté le bot **et sa reconnexion**, alors que la coupure était
+ * passagère et que le gestionnaire est précisément là pour y survivre.
+ *
+ * Un processus qui meurt emporte tous les bots qu'il héberge. On journalise et on
+ * laisse la reconnexion faire son travail — l'événement `end` suit de toute façon.
+ */
+process.on('unhandledRejection', (reason) => {
+  console.error('rejet non capturé (le bot survit) :', reason)
+})
+
+process.on('uncaughtException', (error) => {
+  console.error('exception non capturée (le bot survit) :', error.message)
+})
 
 console.log(`Serveur   ${config.host}:${config.port} (${config.version})`)
 console.log(`Bots      ${config.usernames.join(', ')}`)
